@@ -17,10 +17,10 @@ const ProbeEnv = "VANITYGEN_GPU_PROBE"
 
 // WorkerConfig configures a GPU vanity search worker.
 type WorkerConfig struct {
-	DeviceIndex  int
-	DestTemplate [391]byte // the 391-byte I2P destination to mutate
-	Prefix       string    // target base32 prefix
-	BatchSize    uint64    // hashes per kernel dispatch (e.g. 1<<22)
+	DeviceIndex int
+	Template    [40]uint32 // from destination.SearchTemplate: SHA-256 midstate + last two blocks
+	Prefix      string     // target base32 prefix
+	BatchSize   uint64     // hashes per kernel dispatch (e.g. 1<<22)
 }
 
 // BatchResult holds the outcome of one GPU batch.

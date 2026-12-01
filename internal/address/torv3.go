@@ -12,7 +12,10 @@ import (
 	"strings"
 
 	"filippo.io/edwards25519"
+	"filippo.io/edwards25519/field"
 	"golang.org/x/crypto/sha3"
+
+	"github.com/go-i2p/i2p-vanitygen/internal/destination"
 )
 
 var onionEncoding = base32.StdEncoding.WithPadding(base32.NoPadding)
@@ -23,7 +26,10 @@ type TorV3Scheme struct{}
 func (TorV3Scheme) Network() Network   { return NetworkTorV3 }
 func (TorV3Scheme) Suffix() string     { return ".onion" }
 func (TorV3Scheme) MaxPrefixLen() int  { return 56 }
-func (TorV3Scheme) SupportsGPU() bool  { return true }
+
+// SupportsGPU is false: the search is bound by curve arithmetic, which runs on
+// the CPU, and hashing candidates on a GPU does not speed it up.
+func (TorV3Scheme) SupportsGPU() bool { return false }
 
 func (TorV3Scheme) ValidatePrefix(prefix string) error {
 	if len(prefix) == 0 {
@@ -49,7 +55,7 @@ func (TorV3Scheme) EstimateAttempts(prefixLen int) float64 {
 	for i := 0; i < prefixLen; i++ {
 		attempts *= 32
 	}
-	return attempts / 2
+	return attempts
 }
 
 func (TorV3Scheme) NewCandidate() (Candidate, error) {
@@ -151,26 +157,151 @@ func (c *TorV3Candidate) AdvanceBy(n uint64) {
 	c.counter += n
 }
 
-// CheckPrefix checks whether the current address starts with the given prefix.
-func (c *TorV3Candidate) CheckPrefix(prefix string) bool {
-	return strings.HasPrefix(c.Address(), prefix)
+// TorV3BatchSize is the number of consecutive keys a TorV3Searcher checks per call.
+const TorV3BatchSize = 512
+
+// maxFastPrefix is the longest prefix decided by the public key's y coordinate
+// alone: 49 characters cover 245 bits, short of the sign bit (bit 248 of the
+// base32 stream) and the checksum.
+const maxFastPrefix = 49
+
+// TorV3Searcher walks consecutive keys from a candidate, checking each against
+// a set of prefixes.
+//
+// Turning a curve point into public key bytes needs a field inversion, which
+// costs far more than stepping to the next point. The searcher steps through a
+// whole batch first and then inverts all of the points' Z coordinates with a
+// single inversion (Montgomery's trick).
+type TorV3Searcher struct {
+	cand     *TorV3Candidate
+	prefixes []string
+	fast     []destination.PrefixBits // prefixes cut to maxFastPrefix characters
+
+	batchScalar *edwards25519.Scalar // scalar = TorV3BatchSize
+
+	// Per-batch scratch: each point's Y and Z, and the running product of the Zs
+	y, z, prod [TorV3BatchSize]field.Element
+	hits       []int
 }
 
-// CheckPrefixFast checks the prefix without computing the SHA3-256 checksum.
-// For prefixes up to 51 characters, the checksum bytes (at positions 32-33
-// in the 35-byte payload) cannot affect the base32-encoded prefix, so the
-// expensive SHA3-256 can be skipped entirely.
-func (c *TorV3Candidate) CheckPrefixFast(prefix string) bool {
-	if len(prefix) <= 51 {
-		pubBytes := c.point.Bytes()
-		needed := (len(prefix)*5 + 7) / 8
-		if needed > 32 {
-			needed = 32
-		}
-		partial := strings.ToLower(onionEncoding.EncodeToString(pubBytes[:needed]))
-		return strings.HasPrefix(partial, prefix)
+// NewSearcher prepares a search from c's current key for any of the given
+// lowercase prefixes. The searcher advances c as it goes.
+func (c *TorV3Candidate) NewSearcher(prefixes []string) *TorV3Searcher {
+	s := &TorV3Searcher{cand: c, prefixes: prefixes}
+	for _, p := range prefixes {
+		s.fast = append(s.fast, destination.NewPrefixBits(p[:min(len(p), maxFastPrefix)]))
 	}
-	return strings.HasPrefix(c.Address(), prefix)
+	var buf [32]byte
+	binary.LittleEndian.PutUint64(buf[:8], TorV3BatchSize)
+	s.batchScalar, _ = edwards25519.NewScalar().SetCanonicalBytes(buf[:])
+	return s
+}
+
+// Next checks the next TorV3BatchSize keys and advances the candidate past
+// them. It returns an independent candidate for each key whose address starts
+// with one of the prefixes.
+func (s *TorV3Searcher) Next() []*TorV3Candidate {
+	c := s.cand
+	start := *c
+	startPoint, startScalar := *c.point, *c.scalar
+
+	// Step through the batch, recording each point before moving on
+	X, Y, Z, T := c.point.ExtendedCoordinates()
+	for i := 0; i < TorV3BatchSize; i++ {
+		s.y[i].Set(Y)
+		s.z[i].Set(Z)
+		if i == 0 {
+			s.prod[i].Set(Z)
+		} else {
+			s.prod[i].Multiply(&s.prod[i-1], Z)
+		}
+		addGenerator(X, Y, Z, T)
+	}
+
+	// Walk back, peeling one 1/Z off the inverted product at a time
+	s.hits = s.hits[:0]
+	var inv, zinv, y field.Element
+	inv.Invert(&s.prod[TorV3BatchSize-1])
+	for i := TorV3BatchSize - 1; i >= 0; i-- {
+		if i > 0 {
+			zinv.Multiply(&inv, &s.prod[i-1])
+			inv.Multiply(&inv, &s.z[i])
+		} else {
+			zinv.Set(&inv)
+		}
+		// The public key is the affine y with x's sign in the top bit of the
+		// last byte, which no fast prefix reaches
+		pub := y.Multiply(&s.y[i], &zinv).Bytes()
+		for j := range s.fast {
+			if s.fast[j].Match(pub) {
+				s.hits = append(s.hits, i)
+				break
+			}
+		}
+	}
+
+	if _, err := c.point.SetExtendedCoordinates(X, Y, Z, T); err != nil {
+		panic("address: batch walk left the curve: " + err.Error())
+	}
+	c.scalar.Add(c.scalar, s.batchScalar)
+	c.counter += TorV3BatchSize
+
+	// Rebuild each hit from the start of the batch and confirm the full address
+	var matches []*TorV3Candidate
+	for k := len(s.hits) - 1; k >= 0; k-- {
+		m := start
+		m.point = new(edwards25519.Point).Set(&startPoint)
+		m.scalar = edwards25519.NewScalar().Set(&startScalar)
+		m.AdvanceBy(uint64(s.hits[k]))
+		addr := m.Address()
+		for _, p := range s.prefixes {
+			if strings.HasPrefix(addr, p) {
+				matches = append(matches, &m)
+				break
+			}
+		}
+	}
+	return matches
+}
+
+// The generator point in the form mixed addition wants: y+x, y-x and 2dxy.
+var genYPlusX, genYMinusX, genXY2D = func() (ypx, ymx, xy2d field.Element) {
+	X, Y, Z, _ := edwards25519.NewGeneratorPoint().ExtendedCoordinates()
+	var zinv, x, y, d, t field.Element
+	zinv.Invert(Z)
+	x.Multiply(X, &zinv)
+	y.Multiply(Y, &zinv)
+
+	// d = -121665/121666
+	d.Mult32(d.One(), 121665)
+	t.Mult32(t.One(), 121666)
+	d.Multiply(d.Negate(&d), t.Invert(&t))
+
+	ypx.Add(&y, &x)
+	ymx.Subtract(&y, &x)
+	xy2d.Multiply(&x, &y)
+	xy2d.Multiply(&xy2d, &d)
+	xy2d.Add(&xy2d, &xy2d)
+	return
+}()
+
+// addGenerator adds the generator to the point (X:Y:Z:T) in place, using the
+// mixed addition formulas for extended twisted Edwards coordinates
+// (Hisil-Wong-Carter-Dawson 2008, "madd-2008-hwcd-3").
+func addGenerator(X, Y, Z, T *field.Element) {
+	var a, b, c, d, e, f, g, h field.Element
+	a.Multiply(a.Subtract(Y, X), &genYMinusX)
+	b.Multiply(b.Add(Y, X), &genYPlusX)
+	c.Multiply(T, &genXY2D)
+	d.Add(Z, Z)
+	e.Subtract(&b, &a)
+	f.Subtract(&d, &c)
+	g.Add(&d, &c)
+	h.Add(&b, &a)
+	X.Multiply(&e, &f)
+	Y.Multiply(&g, &h)
+	T.Multiply(&e, &h)
+	Z.Multiply(&f, &g)
 }
 
 // SaveKeys writes the Tor hidden service key files to a directory.

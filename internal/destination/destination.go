@@ -4,9 +4,11 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding"
 	"encoding/base32"
 	"encoding/binary"
 	"fmt"
+	"hash"
 	"os"
 	"strings"
 )
@@ -23,9 +25,16 @@ const (
 	CertPayloadLength       = 4
 	SigTypeEdDSASHA512Ed25519 = 7
 	CryptoTypeElGamal       = 0
+
+	// CounterOffset is where the search counter is stored: in the signing key
+	// padding, at the start of the sixth SHA-256 block. Everything before it
+	// stays fixed during a search, so those five blocks are hashed only once.
+	CounterOffset = 320
 )
 
-var b32Encoding = base32.NewEncoding("abcdefghijklmnopqrstuvwxyz234567").WithPadding(base32.NoPadding)
+const b32Alphabet = "abcdefghijklmnopqrstuvwxyz234567"
+
+var b32Encoding = base32.NewEncoding(b32Alphabet).WithPadding(base32.NoPadding)
 
 // Destination represents an I2P destination with its associated keys.
 type Destination struct {
@@ -91,24 +100,140 @@ func (d *Destination) FullB32Address() string {
 	return d.B32Address() + ".b32.i2p"
 }
 
-// MutateEncryptionKey embeds a counter into the encryption key area to produce
-// a different destination hash without regenerating the Ed25519 signing key.
-func (d *Destination) MutateEncryptionKey(counter uint64) {
-	binary.LittleEndian.PutUint64(d.Raw[0:8], counter)
+// SetCounter embeds a counter into the signing key padding to produce a
+// different destination hash without regenerating the Ed25519 signing key.
+func (d *Destination) SetCounter(counter uint64) {
+	binary.LittleEndian.PutUint64(d.Raw[CounterOffset:CounterOffset+8], counter)
 }
 
-// HasPrefix checks whether the base32-encoded SHA-256 hash of the destination
-// starts with the given prefix. Only encodes enough bytes to cover the prefix
-// length, avoiding the cost of encoding the full 52-character address.
-func (d *Destination) HasPrefix(prefix string) bool {
-	hash := sha256.Sum256(d.Raw[:])
-	// Each base32 character encodes 5 bits. We need ceil(prefixLen*5/8) hash bytes.
-	needed := (len(prefix)*5 + 7) / 8
-	if needed > 32 {
-		needed = 32
+// SearchTemplate describes the destination for a GPU search: the SHA-256 state
+// after the blocks before CounterOffset (8 words), then the remaining two
+// blocks, padded, as big-endian message words (32 words). The counter occupies
+// the first two message words.
+func (d *Destination) SearchTemplate() [40]uint32 {
+	var t [40]uint32
+
+	// The marshaled state is a 4-byte magic followed by the eight state words
+	state := d.midstate()
+	for i := 0; i < 8; i++ {
+		t[i] = binary.BigEndian.Uint32(state[4+i*4:])
 	}
-	partial := b32Encoding.EncodeToString(hash[:needed])
-	return strings.HasPrefix(partial, prefix)
+
+	// SHA-256 padding: 0x80, zeros, then the message length in bits
+	var tail [128]byte
+	n := copy(tail[:], d.Raw[CounterOffset:])
+	tail[n] = 0x80
+	binary.BigEndian.PutUint64(tail[120:], DestinationSize*8)
+	for i := 0; i < 32; i++ {
+		t[8+i] = binary.BigEndian.Uint32(tail[i*4:])
+	}
+	return t
+}
+
+// midstate returns the marshaled SHA-256 state after the bytes before CounterOffset.
+func (d *Destination) midstate() []byte {
+	h := sha256.New()
+	h.Write(d.Raw[:CounterOffset])
+	state, err := h.(encoding.BinaryMarshaler).MarshalBinary()
+	if err != nil {
+		panic("destination: marshaling SHA-256 state: " + err.Error())
+	}
+	return state
+}
+
+// Searcher checks counters against a set of prefixes. It hashes the part of
+// the destination before the counter once, so each check only costs the last
+// two SHA-256 blocks.
+type Searcher struct {
+	dest     *Destination
+	state    []byte
+	h        hash.Hash
+	restore  encoding.BinaryUnmarshaler
+	sum      [sha256.Size]byte
+	prefixes []PrefixBits
+}
+
+// NewSearcher prepares a search of d for any of the given lowercase prefixes.
+// The bytes of d before CounterOffset must not change while it is in use.
+func (d *Destination) NewSearcher(prefixes []string) *Searcher {
+	h := sha256.New()
+	s := &Searcher{
+		dest:    d,
+		state:   d.midstate(),
+		h:       h,
+		restore: h.(encoding.BinaryUnmarshaler),
+	}
+	for _, p := range prefixes {
+		s.prefixes = append(s.prefixes, NewPrefixBits(p))
+	}
+	return s
+}
+
+// Check sets the destination's counter and reports whether its address now
+// starts with one of the prefixes.
+func (s *Searcher) Check(counter uint64) bool {
+	s.dest.SetCounter(counter)
+	if err := s.restore.UnmarshalBinary(s.state); err != nil {
+		panic("destination: restoring SHA-256 state: " + err.Error())
+	}
+	s.h.Write(s.dest.Raw[CounterOffset:])
+	sum := s.h.Sum(s.sum[:0])
+	for i := range s.prefixes {
+		if s.prefixes[i].Match(sum) {
+			return true
+		}
+	}
+	return false
+}
+
+// PrefixBits is a base32 prefix as a bit pattern over the leading bytes of the
+// encoded data, so those bytes can be tested without encoding them. It covers
+// up to 32 bytes.
+type PrefixBits struct {
+	want, mask [sha256.Size]byte
+	n          int  // number of leading bytes the prefix covers
+	never      bool // the prefix cannot occur in an address
+}
+
+// NewPrefixBits converts a lowercase base32 prefix to its bit pattern.
+func NewPrefixBits(prefix string) PrefixBits {
+	var p PrefixBits
+	for i := 0; i < len(prefix); i++ {
+		v := strings.IndexByte(b32Alphabet, prefix[i])
+		if v < 0 {
+			p.never = true
+			break
+		}
+		// Each character is 5 bits, most significant first
+		for b := 0; b < 5; b++ {
+			set := v>>(4-b)&1 != 0
+			bit := i*5 + b
+			if bit >= sha256.Size*8 {
+				// Past 32 bytes an I2P address is zero padding
+				p.never = p.never || set
+				continue
+			}
+			p.mask[bit/8] |= 0x80 >> (bit % 8)
+			if set {
+				p.want[bit/8] |= 0x80 >> (bit % 8)
+			}
+		}
+	}
+	p.n = min((len(prefix)*5+7)/8, sha256.Size)
+	return p
+}
+
+// Match reports whether base32-encoding data would start with the prefix.
+func (p *PrefixBits) Match(data []byte) bool {
+	if p.never {
+		return false
+	}
+	for i := 0; i < p.n; i++ {
+		if data[i]&p.mask[i] != p.want[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // SaveKeys writes the destination and private keys to a file.
@@ -143,10 +268,10 @@ func EstimateAttempts(prefixLen int) float64 {
 	if prefixLen <= 0 {
 		return 1
 	}
-	// 32^n / 2 average attempts
+	// Each attempt matches with probability 1/32^n, so the average is 32^n
 	attempts := 1.0
 	for i := 0; i < prefixLen; i++ {
 		attempts *= 32
 	}
-	return attempts / 2
+	return attempts
 }

@@ -55,7 +55,7 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 
 	handle := C.metalNewWorker(
 		C.int(cfg.DeviceIndex),
-		(*C.uchar)(unsafe.Pointer(&cfg.DestTemplate[0])),
+		(*C.uchar)(unsafe.Pointer(&cfg.Template[0])),
 		cPrefix,
 		C.int(len(cfg.Prefix)),
 		C.ulong(cfg.BatchSize),

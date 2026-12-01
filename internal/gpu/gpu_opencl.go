@@ -51,9 +51,12 @@ static const char* kernelSource =
 "uint ep1_u(uint x) { return rotr_u(x, 6) ^ rotr_u(x, 11) ^ rotr_u(x, 25); }\n"
 "uint sig0_u(uint x) { return rotr_u(x, 7) ^ rotr_u(x, 18) ^ (x >> 3); }\n"
 "uint sig1_u(uint x) { return rotr_u(x, 17) ^ rotr_u(x, 19) ^ (x >> 10); }\n"
+"uint bswap32_u(uint x) {\n"
+"    return (x >> 24) | ((x >> 8) & 0xff00) | ((x << 8) & 0xff0000) | (x << 24);\n"
+"}\n"
 "\n"
 "__kernel void vanity_search(\n"
-"    __global const uchar* dest_template,\n"
+"    __global const uint* tmpl,\n"
 "    const ulong counter_base,\n"
 "    const uint prefix_len,\n"
 "    __global const char* prefix,\n"
@@ -65,33 +68,19 @@ static const char* kernelSource =
 "\n"
 "    if (*match_found != 0) return;\n"
 "\n"
-"    uchar dest[448];\n"
-"    for (uint i = 0; i < 391; i++) dest[i] = dest_template[i];\n"
+"    // Start from the SHA-256 state after the first five blocks of the\n"
+"    // destination, which never change. Only the last two blocks, already\n"
+"    // padded in the template, depend on the counter.\n"
+"    uint h0 = tmpl[0], h1 = tmpl[1], h2 = tmpl[2], h3 = tmpl[3];\n"
+"    uint h4 = tmpl[4], h5 = tmpl[5], h6 = tmpl[6], h7 = tmpl[7];\n"
 "\n"
-"    dest[0] = (uchar)(counter);\n"
-"    dest[1] = (uchar)(counter >> 8);\n"
-"    dest[2] = (uchar)(counter >> 16);\n"
-"    dest[3] = (uchar)(counter >> 24);\n"
-"    dest[4] = (uchar)(counter >> 32);\n"
-"    dest[5] = (uchar)(counter >> 40);\n"
-"    dest[6] = (uchar)(counter >> 48);\n"
-"    dest[7] = (uchar)(counter >> 56);\n"
-"\n"
-"    dest[391] = 0x80;\n"
-"    for (uint i = 392; i < 440; i++) dest[i] = 0;\n"
-"    dest[440] = 0; dest[441] = 0; dest[442] = 0; dest[443] = 0;\n"
-"    dest[444] = 0; dest[445] = 0; dest[446] = 0x0C; dest[447] = 0x38;\n"
-"\n"
-"    uint h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;\n"
-"    uint h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;\n"
-"\n"
-"    for (uint block = 0; block < 7; block++) {\n"
+"    for (uint block = 0; block < 2; block++) {\n"
 "        uint w[64];\n"
-"        uint base = block * 64;\n"
-"        for (uint i = 0; i < 16; i++) {\n"
-"            uint off = base + i * 4;\n"
-"            w[i] = ((uint)dest[off] << 24) | ((uint)dest[off+1] << 16) |\n"
-"                   ((uint)dest[off+2] << 8) | (uint)dest[off+3];\n"
+"        for (uint i = 0; i < 16; i++) w[i] = tmpl[8 + block * 16 + i];\n"
+"        if (block == 0) {\n"
+"            // The counter is the first 8 bytes of this block, little-endian\n"
+"            w[0] = bswap32_u((uint)counter);\n"
+"            w[1] = bswap32_u((uint)(counter >> 32));\n"
 "        }\n"
 "        for (uint i = 16; i < 64; i++)\n"
 "            w[i] = sig1_u(w[i-2]) + w[i-7] + sig0_u(w[i-15]) + w[i-16];\n"
@@ -479,7 +468,7 @@ void* oclNewWorker(int deviceIndex, const unsigned char* destTemplate,
     }
 
     cl_mem destBuf = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
-                                    391, (void*)destTemplate, &err);
+                                    160, (void*)destTemplate, &err);
     cl_mem prefixBuf = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
                                       prefixLen, (void*)prefix, &err);
 
@@ -786,7 +775,7 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 
 	handle := C.oclNewWorker(
 		C.int(cfg.DeviceIndex),
-		(*C.uchar)(unsafe.Pointer(&cfg.DestTemplate[0])),
+		(*C.uchar)(unsafe.Pointer(&cfg.Template[0])),
 		cPrefix,
 		C.int(len(cfg.Prefix)),
 		C.ulong(cfg.BatchSize),

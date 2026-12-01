@@ -11,7 +11,8 @@ int metalAvailable(void);
 char** metalListDevices(int* count);
 
 // Creates a new Metal compute worker. Returns an opaque handle, or NULL on failure.
-// destTemplate: 391-byte I2P destination template
+// destTemplate: search template, 40 uint32 words (SHA-256 state after the
+//   destination's first five blocks, then its last two padded blocks)
 // prefix: target base32 prefix string
 // prefixLen: length of prefix
 // batchSize: number of hashes per dispatch

@@ -122,28 +122,12 @@ jobs:
           LDFLAGS="-s -w -X github.com/go-i2p/i2p-vanitygen/internal/version.Version=${{ github.ref_name }}"
           go build -trimpath -ldflags "${LDFLAGS}" -o "vanitygenerator" .
 
-      - name: Create app icon
-        run: |
-          ICONSET="AppIcon.iconset"
-          mkdir -p "$ICONSET"
-          sips -z 16 16     winres/icon16.png  --out "$ICONSET/icon_16x16.png"
-          sips -z 32 32     winres/icon32.png  --out "$ICONSET/icon_16x16@2x.png"
-          sips -z 32 32     winres/icon32.png  --out "$ICONSET/icon_32x32.png"
-          sips -z 64 64     winres/icon64.png  --out "$ICONSET/icon_32x32@2x.png"
-          sips -z 128 128   winres/icon128.png --out "$ICONSET/icon_128x128.png"
-          sips -z 256 256   winres/icon256.png --out "$ICONSET/icon_128x128@2x.png"
-          sips -z 256 256   winres/icon256.png --out "$ICONSET/icon_256x256.png"
-          sips -z 256 256   winres/icon256.png --out "$ICONSET/icon_256x256@2x.png"
-          sips -z 256 256   winres/icon256.png --out "$ICONSET/icon_512x512.png"
-          sips -z 256 256   winres/icon256.png --out "$ICONSET/icon_512x512@2x.png"
-          iconutil -c icns "$ICONSET" -o AppIcon.icns
-
       - name: Create app bundle
         run: |
           APP="Vanity Domain Generator.app"
           mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
           cp vanitygenerator "$APP/Contents/MacOS/"
-          cp AppIcon.icns "$APP/Contents/Resources/"
+          cp darwin/AppIcon.icns "$APP/Contents/Resources/"
           VERSION="${{ github.ref_name }}"
           VERSION="${VERSION#v}"
           sed "s/VERSION/$VERSION/g" darwin/Info.plist > "$APP/Contents/Info.plist"
@@ -171,6 +155,7 @@ jobs:
           brew install create-dmg || true
           create-dmg \
             --volname "Vanity Domain Generator" \
+            --volicon "darwin/AppIcon.icns" \
             --window-pos 200 120 \
             --window-size 540 380 \
             --icon-size 80 \

@@ -19,6 +19,9 @@ type Config struct {
 	Network        string `json:"network,omitempty"`
 	WindowWidth    int    `json:"window_width,omitempty"`  // in dp
 	WindowHeight   int    `json:"window_height,omitempty"` // in dp
+
+	// Speeds holds the last measured keys/sec per search setup, used for time estimates.
+	Speeds map[string]float64 `json:"speeds,omitempty"`
 }
 
 // Load reads the config from disk. If the file does not exist,

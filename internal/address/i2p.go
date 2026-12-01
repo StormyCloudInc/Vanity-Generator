@@ -33,23 +33,6 @@ func (c *I2PCandidate) Address() string     { return c.Dest.B32Address() }
 func (c *I2PCandidate) FullAddress() string { return c.Dest.FullB32Address() }
 func (c *I2PCandidate) SaveKeys(path string) error { return c.Dest.SaveKeys(path) }
 
-// MutateAndCheck mutates the encryption key with the given counter and checks the prefix.
-func (c *I2PCandidate) MutateAndCheck(counter uint64, prefix string) bool {
-	c.Dest.MutateEncryptionKey(counter)
-	return c.Dest.HasPrefix(prefix)
-}
-
-// MutateAndCheckAny mutates the encryption key and checks against multiple prefixes.
-func (c *I2PCandidate) MutateAndCheckAny(counter uint64, prefixes []string) bool {
-	c.Dest.MutateEncryptionKey(counter)
-	for _, p := range prefixes {
-		if c.Dest.HasPrefix(p) {
-			return true
-		}
-	}
-	return false
-}
-
 // Clone returns a deep copy of the candidate, safe to send across goroutines.
 func (c *I2PCandidate) Clone() *I2PCandidate {
 	newDest := *c.Dest
@@ -58,7 +41,3 @@ func (c *I2PCandidate) Clone() *I2PCandidate {
 	return &I2PCandidate{Dest: &newDest}
 }
 
-// Raw returns the raw destination bytes (needed for GPU worker template).
-func (c *I2PCandidate) Raw() [destination.DestinationSize]byte {
-	return c.Dest.Raw
-}

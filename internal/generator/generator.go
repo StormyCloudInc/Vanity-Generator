@@ -2,7 +2,6 @@ package generator
 
 import (
 	"context"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -113,12 +112,7 @@ func (g *Generator) Start(ctx context.Context) (<-chan Result, <-chan Stats) {
 		workerWg.Add(1)
 		go func() {
 			defer workerWg.Done()
-			switch g.scheme.Network() {
-			case address.NetworkI2P:
-				g.gpuWorker(ctx, &totalChecked, resultCh, startTime)
-			case address.NetworkTorV3:
-				g.torV3GPUWorker(ctx, &totalChecked, resultCh, startTime)
-			}
+			g.gpuWorker(ctx, &totalChecked, resultCh, startTime)
 		}()
 	}
 
@@ -197,10 +191,10 @@ func (g *Generator) gpuWorker(ctx context.Context, totalChecked *atomic.Uint64, 
 
 	batchSize := uint64(1 << 22) // ~4M hashes per dispatch
 	gpuW, err := gpu.NewWorker(gpu.WorkerConfig{
-		DeviceIndex:  g.gpuDevice,
-		DestTemplate: origRaw,
-		Prefix:       g.shortestPrefix(),
-		BatchSize:    batchSize,
+		DeviceIndex: g.gpuDevice,
+		Template:    i2pCand.Dest.SearchTemplate(),
+		Prefix:      g.shortestPrefix(),
+		BatchSize:   batchSize,
 	})
 	if err != nil {
 		return // GPU unavailable, CPU workers continue
@@ -226,9 +220,9 @@ func (g *Generator) gpuWorker(ctx context.Context, totalChecked *atomic.Uint64, 
 
 		if result.Found {
 			// Restore original template before mutating for verification,
-			// keeping it aligned with the GPU kernel's baked-in DestTemplate.
+			// keeping it aligned with the GPU kernel's baked-in template.
 			i2pCand.Dest.Raw = origRaw
-			i2pCand.Dest.MutateEncryptionKey(result.MatchCounter)
+			i2pCand.Dest.SetCounter(result.MatchCounter)
 			addr := i2pCand.FullAddress()
 			if !g.matchesAny(addr) {
 				continue // false positive from shorter GPU prefix
@@ -242,142 +236,6 @@ func (g *Generator) gpuWorker(ctx context.Context, totalChecked *atomic.Uint64, 
 				Duration:  time.Since(startTime),
 			})
 		}
-	}
-}
-
-func (g *Generator) torV3GPUWorker(ctx context.Context, totalChecked *atomic.Uint64, resultCh chan<- Result, startTime time.Time) {
-	cand, err := address.NewTorV3Candidate()
-	if err != nil {
-		return
-	}
-
-	batchSize := uint64(1 << 18) // 262144 keys per GPU dispatch
-	gpuW, err := gpu.NewTorV3Worker(gpu.TorV3WorkerConfig{
-		DeviceIndex: g.gpuDevice,
-		Prefix:      g.shortestPrefix(),
-		BatchSize:   batchSize,
-	})
-	if err != nil {
-		return // GPU unavailable, CPU workers continue
-	}
-	defer gpuW.Close()
-
-	// Use multiple CPU cores to precompute keys in parallel.
-	// Each core handles a chunk of the batch starting at a different offset.
-	precomputeCores := runtime.NumCPU()
-	if precomputeCores > 8 {
-		precomputeCores = 8 // diminishing returns beyond 8
-	}
-	if precomputeCores < 1 {
-		precomputeCores = 1
-	}
-	chunkSize := batchSize / uint64(precomputeCores)
-
-	// Double-buffer pipeline: CPU precomputes into one buffer while GPU
-	// processes the other, eliminating idle time on both sides.
-	bufA := make([]byte, batchSize*32)
-	bufB := make([]byte, batchSize*32)
-
-	type gpuBatchResult struct {
-		result gpu.BatchResult
-		err    error
-	}
-	gpuDone := make(chan gpuBatchResult, 1)
-
-	// parallelPrecompute fills buf with pubkeys using multiple goroutines.
-	// cand is advanced by batchSize keys total. Returns the snapshot from
-	// before precomputation started.
-	parallelPrecompute := func(buf []byte) *address.TorV3Candidate {
-		snapshot := cand.Clone()
-
-		if precomputeCores == 1 {
-			// Fast path: no goroutine overhead
-			for i := uint64(0); i < batchSize; i++ {
-				copy(buf[i*32:(i+1)*32], cand.PublicKeyBytes())
-				cand.Advance()
-			}
-			return snapshot
-		}
-
-		// Create per-chunk candidates at the right offsets
-		chunks := make([]*address.TorV3Candidate, precomputeCores)
-		chunks[0] = cand.Clone() // chunk 0 starts at current position
-		for c := 1; c < precomputeCores; c++ {
-			chunks[c] = cand.Clone()
-			chunks[c].AdvanceBy(uint64(c) * chunkSize)
-		}
-
-		// Parallel precompute
-		var wg sync.WaitGroup
-		for c := 0; c < precomputeCores; c++ {
-			wg.Add(1)
-			go func(chunkIdx int) {
-				defer wg.Done()
-				cc := chunks[chunkIdx]
-				start := uint64(chunkIdx) * chunkSize
-				end := start + chunkSize
-				if chunkIdx == precomputeCores-1 {
-					end = batchSize // last chunk gets any remainder
-				}
-				for i := start; i < end; i++ {
-					copy(buf[i*32:(i+1)*32], cc.PublicKeyBytes())
-					cc.Advance()
-				}
-			}(c)
-		}
-		wg.Wait()
-
-		// Advance cand past this entire batch
-		cand.AdvanceBy(batchSize)
-		return snapshot
-	}
-
-	// Precompute first batch into bufA
-	snapshotA := parallelPrecompute(bufA)
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		default:
-		}
-
-		// Submit current batch to GPU (non-blocking via goroutine)
-		currentBuf := bufA
-		currentSnapshot := snapshotA
-		go func() {
-			r, e := gpuW.RunBatch(currentBuf, batchSize)
-			gpuDone <- gpuBatchResult{r, e}
-		}()
-
-		// While GPU works, CPU precomputes next batch into the other buffer
-		snapshotB := parallelPrecompute(bufB)
-
-		// Wait for GPU result
-		gr := <-gpuDone
-		if gr.err != nil {
-			return
-		}
-
-		totalChecked.Add(gr.result.Checked)
-
-		if gr.result.Found {
-			// GPU matched shortest prefix; verify against all prefixes on CPU
-			currentSnapshot.AdvanceBy(gr.result.MatchCounter)
-			addr := currentSnapshot.FullAddress()
-			if g.matchesAny(addr) {
-				sendResult(ctx, resultCh, Result{
-					Candidate: currentSnapshot,
-					Address:   addr,
-					Attempts:  totalChecked.Load(),
-					Duration:  time.Since(startTime),
-				})
-			}
-		}
-
-		// Swap buffers: next iteration submits bufB, precomputes into bufA
-		bufA, bufB = bufB, bufA
-		snapshotA = snapshotB
 	}
 }
 
@@ -398,6 +256,7 @@ func (g *Generator) i2pWorker(ctx context.Context, workerID int, totalChecked *a
 		return
 	}
 	i2pCand := cand.(*address.I2PCandidate)
+	search := i2pCand.Dest.NewSearcher(g.prefixes)
 
 	baseCounter := uint64(workerID) << 48
 	counter := baseCounter
@@ -415,7 +274,7 @@ func (g *Generator) i2pWorker(ctx context.Context, workerID int, totalChecked *a
 			}
 		}
 
-		if i2pCand.MutateAndCheckAny(counter, g.prefixes) {
+		if search.Check(counter) {
 			totalChecked.Add(localChecked + 1)
 			localChecked = 0
 			sendResult(ctx, resultCh, Result{
@@ -430,6 +289,7 @@ func (g *Generator) i2pWorker(ctx context.Context, workerID int, totalChecked *a
 				return
 			}
 			i2pCand = newCand.(*address.I2PCandidate)
+			search = i2pCand.Dest.NewSearcher(g.prefixes)
 			counter = baseCounter // reset counter for new candidate
 			continue
 		}
@@ -449,42 +309,24 @@ func (g *Generator) torV3Worker(ctx context.Context, workerID int, totalChecked 
 	if workerID > 0 {
 		cand.AdvanceBy(uint64(workerID) << 48)
 	}
-
-	batchSize := uint64(1024)
-	localChecked := uint64(0)
+	search := cand.NewSearcher(g.prefixes)
 
 	for {
-		if localChecked%batchSize == 0 {
-			totalChecked.Add(localChecked)
-			localChecked = 0
-			select {
-			case <-ctx.Done():
-				return
-			default:
-			}
+		select {
+		case <-ctx.Done():
+			return
+		default:
 		}
 
-		matched := false
-		for _, p := range g.prefixes {
-			if cand.CheckPrefixFast(p) {
-				matched = true
-				break
-			}
-		}
-		if matched {
-			totalChecked.Add(localChecked + 1)
-			localChecked = 0
-			// Clone before sending — cand continues advancing after this
-			snapshot := cand.Clone()
+		matches := search.Next()
+		totalChecked.Add(address.TorV3BatchSize)
+		for _, m := range matches {
 			sendResult(ctx, resultCh, Result{
-				Candidate: snapshot,
-				Address:   snapshot.FullAddress(),
+				Candidate: m,
+				Address:   m.FullAddress(),
 				Attempts:  totalChecked.Load(),
 				Duration:  time.Since(startTime),
 			})
 		}
-
-		cand.Advance()
-		localChecked++
 	}
 }

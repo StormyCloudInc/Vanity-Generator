@@ -1,10 +1,12 @@
 package address
 
 import (
+	"bytes"
 	"encoding/base32"
 	"strings"
 	"testing"
 
+	"filippo.io/edwards25519"
 	"golang.org/x/crypto/sha3"
 )
 
@@ -217,8 +219,8 @@ func TestTorV3SchemeInterface(t *testing.T) {
 	if s.MaxPrefixLen() != 56 {
 		t.Errorf("expected max prefix 56, got %d", s.MaxPrefixLen())
 	}
-	if !s.SupportsGPU() {
-		t.Error("Tor v3 should support GPU")
+	if s.SupportsGPU() {
+		t.Error("Tor v3 search is CPU-bound and should not report GPU support")
 	}
 
 	c, err := s.NewCandidate()
@@ -317,6 +319,74 @@ func TestTorV3BatchReconstruction(t *testing.T) {
 			t.Errorf("batch reconstruction at index %d failed: got %s, want %s",
 				idx, reconstructed.Address(), addresses[idx])
 		}
+	}
+}
+
+// The batched searcher must find exactly the keys a one-by-one walk finds.
+func TestTorV3SearcherMatchesSequentialWalk(t *testing.T) {
+	c, err := NewTorV3Candidate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefixes := []string{"a", "7", "qq", "b2"}
+	const batches = 4
+
+	// Walk one key at a time, recording the addresses that match
+	walk := c.Clone()
+	var want []string
+	for i := 0; i < batches*TorV3BatchSize; i++ {
+		addr := walk.Address()
+		for _, p := range prefixes {
+			if strings.HasPrefix(addr, p) {
+				want = append(want, addr)
+				break
+			}
+		}
+		walk.Advance()
+	}
+	if len(want) == 0 {
+		t.Fatal("sequential walk found no matches; expected about 130")
+	}
+
+	s := c.NewSearcher(prefixes)
+	var got []*TorV3Candidate
+	for i := 0; i < batches; i++ {
+		got = append(got, s.Next()...)
+	}
+
+	if len(got) != len(want) {
+		t.Fatalf("searcher found %d matches, sequential walk found %d", len(got), len(want))
+	}
+	for i, m := range got {
+		if m.Address() != want[i] {
+			t.Fatalf("match %d: got %s, want %s", i, m.Address(), want[i])
+		}
+		// The private scalar must still produce the public key
+		pub := new(edwards25519.Point).ScalarBaseMult(m.scalar).Bytes()
+		if !bytes.Equal(pub, m.PublicKeyBytes()) {
+			t.Fatalf("match %d: scalar does not match public key", i)
+		}
+	}
+
+	// The candidate itself must end up where the walk did
+	if c.Address() != walk.Address() {
+		t.Fatalf("after %d batches candidate is at %s, walk at %s", batches, c.Address(), walk.Address())
+	}
+	if pub := new(edwards25519.Point).ScalarBaseMult(c.scalar).Bytes(); !bytes.Equal(pub, c.PublicKeyBytes()) {
+		t.Fatal("candidate scalar does not match its public key after batches")
+	}
+}
+
+func BenchmarkTorV3Searcher(b *testing.B) {
+	c, err := NewTorV3Candidate()
+	if err != nil {
+		b.Fatal(err)
+	}
+	s := c.NewSearcher([]string{"zzzzzzzzzz"})
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i += TorV3BatchSize {
+		s.Next()
 	}
 }
 

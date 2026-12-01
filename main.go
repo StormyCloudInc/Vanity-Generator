@@ -26,7 +26,7 @@ func main() {
 		w.Option(app.Title("Vanity Domain Generator"))
 		// Restore the last window size; the OS clamps it to the screen if
 		// needed, so small displays keep whatever fits.
-		width, height := unit.Dp(520), unit.Dp(820)
+		width, height := unit.Dp(480), unit.Dp(840)
 		if cfg := config.Load(); cfg.WindowWidth >= 300 && cfg.WindowHeight >= 300 {
 			width, height = unit.Dp(cfg.WindowWidth), unit.Dp(cfg.WindowHeight)
 		}

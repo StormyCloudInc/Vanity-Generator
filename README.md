@@ -1,11 +1,11 @@
 # Vanity Domain Generator
 
-A cross-platform desktop application for generating vanity I2P (`.b32.i2p`) and Tor v3 (`.onion`) addresses with custom prefixes. GPU accelerated.
+A cross-platform desktop application for generating vanity I2P (`.b32.i2p`) and Tor v3 (`.onion`) addresses with custom prefixes. I2P searches are GPU accelerated.
 
 Instead of accepting a randomly generated address, search for one that starts with a meaningful prefix like `hello`, `stormy`, or `yourhandle`.
 
 <p align="center">
-  <img src=".github/images/screenshot-idle.png" alt="Vanity Domain Generator - Idle" width="380">
+  <img src=".github/images/screenshot-searching.png" alt="Vanity Domain Generator - Searching" width="380">
   &nbsp;&nbsp;
   <img src=".github/images/screenshot-result.png" alt="Vanity Domain Generator - Result" width="380">
 </p>
@@ -13,8 +13,8 @@ Instead of accepting a randomly generated address, search for one that starts wi
 ## Features
 
 - **I2P + Tor v3** — generate vanity `.b32.i2p` and `.onion` addresses
-- **GPU acceleration** — Metal (macOS), OpenCL (Windows/Linux) for massively parallel key searching
-- **Parallel CPU generation** — uses all available CPU cores (~500K keys/sec per core for I2P, ~300K for Tor)
+- **GPU acceleration** — Metal (macOS), OpenCL (Windows/Linux) for massively parallel I2P key searching
+- **Parallel CPU generation** — uses all available CPU cores (~22M keys/sec per core for I2P, ~8M for Tor on an Apple M4)
 - **Real-time progress** — live speed, checked count, and estimated time to find a match
 - **Auto-update** — checks for new releases on GitHub and updates in-place
 - **Code signed** — all platform binaries are signed and verifiable
@@ -40,9 +40,9 @@ All binaries are code signed:
 1. Launch the application
 2. Select your network — **I2P** or **Tor v3**
 3. Enter your desired prefix (valid characters: `a-z`, `2-7` for I2P; `a-z`, `2-7` for Tor)
-4. Adjust the CPU cores slider and enable GPU if available
-5. Click **Start Search**
-6. When a match is found, click **Save Keys** to export the private keys
+4. Adjust the CPU cores slider and, for I2P, enable GPU if available
+5. Click **Start search**
+6. When a match is found, click **Save keys** to export the private keys
 
 ### I2P
 
@@ -54,25 +54,37 @@ Keys are saved as a hidden service directory (`hs_ed25519_secret_key`, `hs_ed255
 
 ### How long will it take?
 
-Each additional character in the prefix increases the search space by 32x. GPU acceleration can dramatically reduce these times.
+Each additional character in the prefix makes the search 32 times longer. Finding an `n`-character prefix takes `32^n` attempts on average, so the time depends on how many keys per second your hardware checks.
 
-**I2P (.b32.i2p) — CPU only, 8 cores:**
+Speeds measured on an Apple M4 (10 cores, built-in GPU):
 
-| Prefix Length | Expected Time |
-|:---:|---|
-| 1 | Instant |
-| 2 | Instant |
-| 3 | ~8 seconds |
-| 4 | ~4 minutes |
-| 5 | ~2 hours |
-| 6 | ~3 days |
-| 7 | ~86 days |
+| Setup | I2P | Tor v3 |
+|---|---:|---:|
+| 1 CPU core | 22M keys/sec | 7.9M keys/sec |
+| 10 CPU cores | 132M keys/sec | 42M keys/sec |
+| 10 CPU cores + GPU | 381M keys/sec | CPU only |
 
-With GPU acceleration (OpenCL/Metal), I2P searches run ~100M+ keys/sec, reducing a 5-character search to seconds.
+Average time to find a match at those speeds:
+
+| Prefix Length | I2P, CPU + GPU | I2P, CPU only | Tor v3 |
+|:---:|---|---|---|
+| 1–4 | Instant | Instant | Instant |
+| 5 | Instant | Instant | ~1 second |
+| 6 | ~3 seconds | ~8 seconds | ~25 seconds |
+| 7 | ~90 seconds | ~4 minutes | ~14 minutes |
+| 8 | ~48 minutes | ~2.5 hours | ~7 hours |
+| 9 | ~1 day | ~3 days | ~10 days |
+| 10 | ~5 weeks | ~3 months | ~10 months |
+
+These are averages, and the search is down to luck: about half of all searches finish in under 70% of the time shown, and about one in seven takes more than twice as long.
+
+Tor v3 is slower because every candidate needs an elliptic-curve operation rather than just a hash. That work runs on the CPU, so Tor searches do not use the GPU.
+
+The app shows its own estimate under the prefix field. It starts from the figures above, then switches to the speed it measures on your machine once a search has run for a couple of seconds.
 
 ### GPU requirements
 
-The GPU switch only appears when a compute device is detected at startup.
+The GPU switch only appears for I2P, and only when a compute device is detected at startup.
 
 - **macOS** — Metal, works out of the box on Apple Silicon.
 - **Windows** — OpenCL, provided by the NVIDIA/AMD/Intel graphics driver. No extra setup needed.
@@ -127,13 +139,13 @@ GOOS=darwin GOARCH=arm64 CGO_ENABLED=1 \
 
 ### I2P
 
-The generator creates I2P destinations using Ed25519 signing keys and checks if the resulting base32 address starts with the target prefix. Each CPU core runs an independent search loop, mutating the encryption key via a counter to produce different destination hashes without regenerating the full key pair each time. On GPU, the SHA-256 hash computation is offloaded to thousands of parallel threads.
+The generator creates I2P destinations using Ed25519 signing keys and checks if the resulting base32 address starts with the target prefix. Each CPU core runs an independent search loop, writing a counter into the signing key padding to produce different destination hashes without regenerating the key pair each time. The counter sits near the end of the destination, so the SHA-256 state for everything before it is computed once and each attempt only hashes the last two blocks. On GPU, that hash computation is offloaded to thousands of parallel threads.
 
 When a match is found, the destination (391 bytes) and private keys are saved to a `.dat` file compatible with I2P router software.
 
 ### Tor v3
 
-Tor v3 onion addresses are derived from Ed25519 public keys via SHA-3 (SHAKE-256). The generator uses a hybrid approach: the CPU performs key expansion (scalar clamping + base point multiply) while the GPU checks candidate public keys against the target prefix. Keys are saved in Tor's hidden service directory format.
+A Tor v3 onion address is the base32 encoding of an Ed25519 public key followed by a short checksum, so the prefix is decided by the public key alone. Each CPU core starts from a random key and steps to the next one by adding the curve's base point, which is far cheaper than generating a fresh key. Converting a curve point to public key bytes needs a field inversion, the expensive part, so the generator steps through 512 keys at a time and inverts them all with a single inversion (Montgomery's trick). Keys are saved in Tor's hidden service directory format.
 
 ## Configuration
 

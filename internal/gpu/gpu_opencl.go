@@ -16,129 +16,17 @@ package gpu
 #include <string.h>
 #include <stdio.h>
 
-// SHA-256 + Base32 prefix check OpenCL kernel
-static const char* kernelSource =
-"// SHA-256 round constants\n"
-"__constant uint K[64] = {\n"
-"    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5,\n"
-"    0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,\n"
-"    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,\n"
-"    0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,\n"
-"    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc,\n"
-"    0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,\n"
-"    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,\n"
-"    0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,\n"
-"    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,\n"
-"    0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,\n"
-"    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3,\n"
-"    0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,\n"
-"    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5,\n"
-"    0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,\n"
-"    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,\n"
-"    0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2\n"
-"};\n"
-"\n"
-"__constant char B32[32] = {\n"
-"    'a','b','c','d','e','f','g','h','i','j','k','l','m',\n"
-"    'n','o','p','q','r','s','t','u','v','w','x','y','z',\n"
-"    '2','3','4','5','6','7'\n"
-"};\n"
-"\n"
-"uint rotr_u(uint x, uint n) { return (x >> n) | (x << (32 - n)); }\n"
-"uint ch_u(uint x, uint y, uint z) { return (x & y) ^ (~x & z); }\n"
-"uint maj_u(uint x, uint y, uint z) { return (x & y) ^ (x & z) ^ (y & z); }\n"
-"uint ep0_u(uint x) { return rotr_u(x, 2) ^ rotr_u(x, 13) ^ rotr_u(x, 22); }\n"
-"uint ep1_u(uint x) { return rotr_u(x, 6) ^ rotr_u(x, 11) ^ rotr_u(x, 25); }\n"
-"uint sig0_u(uint x) { return rotr_u(x, 7) ^ rotr_u(x, 18) ^ (x >> 3); }\n"
-"uint sig1_u(uint x) { return rotr_u(x, 17) ^ rotr_u(x, 19) ^ (x >> 10); }\n"
-"uint bswap32_u(uint x) {\n"
-"    return (x >> 24) | ((x >> 8) & 0xff00) | ((x << 8) & 0xff0000) | (x << 24);\n"
-"}\n"
-"\n"
-"__kernel void vanity_search(\n"
-"    __global const uint* tmpl,\n"
-"    const ulong counter_base,\n"
-"    const uint prefix_len,\n"
-"    __global const char* prefix,\n"
-"    __global int* match_found,\n"
-"    __global ulong* match_counter\n"
-") {\n"
-"    ulong gid = get_global_id(0);\n"
-"    ulong counter = counter_base + gid;\n"
-"\n"
-"    if (*match_found != 0) return;\n"
-"\n"
-"    // Start from the SHA-256 state after the first five blocks of the\n"
-"    // destination, which never change. Only the last two blocks, already\n"
-"    // padded in the template, depend on the counter.\n"
-"    uint h0 = tmpl[0], h1 = tmpl[1], h2 = tmpl[2], h3 = tmpl[3];\n"
-"    uint h4 = tmpl[4], h5 = tmpl[5], h6 = tmpl[6], h7 = tmpl[7];\n"
-"\n"
-"    for (uint block = 0; block < 2; block++) {\n"
-"        uint w[64];\n"
-"        for (uint i = 0; i < 16; i++) w[i] = tmpl[8 + block * 16 + i];\n"
-"        if (block == 0) {\n"
-"            // The counter is the first 8 bytes of this block, little-endian\n"
-"            w[0] = bswap32_u((uint)counter);\n"
-"            w[1] = bswap32_u((uint)(counter >> 32));\n"
-"        }\n"
-"        for (uint i = 16; i < 64; i++)\n"
-"            w[i] = sig1_u(w[i-2]) + w[i-7] + sig0_u(w[i-15]) + w[i-16];\n"
-"\n"
-"        uint a = h0, b = h1, c = h2, d = h3;\n"
-"        uint e = h4, f = h5, g = h6, h = h7;\n"
-"        for (uint i = 0; i < 64; i++) {\n"
-"            uint t1 = h + ep1_u(e) + ch_u(e, f, g) + K[i] + w[i];\n"
-"            uint t2 = ep0_u(a) + maj_u(a, b, c);\n"
-"            h = g; g = f; f = e; e = d + t1;\n"
-"            d = c; c = b; b = a; a = t1 + t2;\n"
-"        }\n"
-"        h0 += a; h1 += b; h2 += c; h3 += d;\n"
-"        h4 += e; h5 += f; h6 += g; h7 += h;\n"
-"    }\n"
-"\n"
-"    uchar hash[32];\n"
-"    hash[0]=(h0>>24); hash[1]=(h0>>16); hash[2]=(h0>>8); hash[3]=h0;\n"
-"    hash[4]=(h1>>24); hash[5]=(h1>>16); hash[6]=(h1>>8); hash[7]=h1;\n"
-"    hash[8]=(h2>>24); hash[9]=(h2>>16); hash[10]=(h2>>8); hash[11]=h2;\n"
-"    hash[12]=(h3>>24); hash[13]=(h3>>16); hash[14]=(h3>>8); hash[15]=h3;\n"
-"    hash[16]=(h4>>24); hash[17]=(h4>>16); hash[18]=(h4>>8); hash[19]=h4;\n"
-"    hash[20]=(h5>>24); hash[21]=(h5>>16); hash[22]=(h5>>8); hash[23]=h5;\n"
-"    hash[24]=(h6>>24); hash[25]=(h6>>16); hash[26]=(h6>>8); hash[27]=h6;\n"
-"    hash[28]=(h7>>24); hash[29]=(h7>>16); hash[30]=(h7>>8); hash[31]=h7;\n"
-"\n"
-"    uint bit_offset = 0;\n"
-"    int match = 1;\n"
-"    for (uint i = 0; i < prefix_len; i++) {\n"
-"        uint byte_idx = bit_offset / 8;\n"
-"        uint bit_idx = bit_offset % 8;\n"
-"        uint val;\n"
-"        if (bit_idx <= 3)\n"
-"            val = (hash[byte_idx] >> (3 - bit_idx)) & 0x1f;\n"
-"        else\n"
-"            val = ((hash[byte_idx] << (bit_idx - 3)) | (hash[byte_idx + 1] >> (11 - bit_idx))) & 0x1f;\n"
-"        if (B32[val] != prefix[i]) { match = 0; break; }\n"
-"        bit_offset += 5;\n"
-"    }\n"
-"\n"
-"    if (match) {\n"
-"        if (atomic_cmpxchg(match_found, 0, 1) == 0) {\n"
-"            *match_counter = counter;\n"
-"        }\n"
-"    }\n"
-"}\n";
+// Number of 32-bit words in the parameter buffer passed with every batch.
+#define OCL_PARAM_WORDS 52
 
 typedef struct {
     cl_context context;
     cl_command_queue queue;
     cl_kernel kernel;
     cl_program program;
-    cl_mem destBuf;
-    cl_mem prefixBuf;
-    cl_mem matchFoundBuf;
-    cl_mem matchCounterBuf;
-    cl_ulong batchSize;
-    int prefixLen;
+    cl_mem paramsBuf;
+    cl_mem outBuf;
+    int outDirty;
 } OpenCLWorker;
 
 static cl_device_id* g_devices = NULL;
@@ -230,8 +118,8 @@ char* oclDeviceVendor(int index) {
     return strdup(vendor);
 }
 
-// Compiles and runs a tiny kernel exercising the features the real kernels
-// need (global int32 atomic_cmpxchg, 64-bit integers). Returns 1 on success.
+// Compiles and runs a tiny kernel as a check of the driver's compiler (global
+// int32 atomic_cmpxchg, 64-bit integers). Returns 1 on success.
 // Run from a disposable subprocess: broken driver compilers (e.g. Mesa r600)
 // abort() instead of returning a build error, killing the calling process.
 int oclProbeDevice(int index) {
@@ -291,8 +179,9 @@ int oclProbeDevice(int index) {
     return ok;
 }
 
-void* oclNewWorker(int deviceIndex, const unsigned char* destTemplate,
-                   const char* prefix, int prefixLen, unsigned long batchSize) {
+// source: OpenCL C source defining the kernel "vanity_search", which takes
+// the parameter buffer and a two-word result buffer (found flag, matching nonce)
+void* oclNewWorker(int deviceIndex, const char* source) {
     ensureInit();
     if (deviceIndex < 0 || deviceIndex >= g_deviceCount) return NULL;
 
@@ -305,9 +194,8 @@ void* oclNewWorker(int deviceIndex, const unsigned char* destTemplate,
     cl_command_queue queue = clCreateCommandQueue(ctx, dev, 0, &err);
     if (err != CL_SUCCESS) { clReleaseContext(ctx); return NULL; }
 
-    const char* src = kernelSource;
-    size_t srcLen = strlen(kernelSource);
-    cl_program prog = clCreateProgramWithSource(ctx, 1, &src, &srcLen, &err);
+    size_t srcLen = strlen(source);
+    cl_program prog = clCreateProgramWithSource(ctx, 1, &source, &srcLen, &err);
     if (err != CL_SUCCESS) { clReleaseCommandQueue(queue); clReleaseContext(ctx); return NULL; }
 
     err = clBuildProgram(prog, 1, &dev, NULL, NULL, NULL);
@@ -329,79 +217,75 @@ void* oclNewWorker(int deviceIndex, const unsigned char* destTemplate,
         return NULL;
     }
 
-    cl_mem destBuf = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
-                                    160, (void*)destTemplate, &err);
-    cl_mem prefixBuf = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
-                                      prefixLen, (void*)prefix, &err);
+    cl_int err2;
+    cl_mem paramsBuf = clCreateBuffer(ctx, CL_MEM_READ_ONLY,
+                                      OCL_PARAM_WORDS * sizeof(cl_uint), NULL, &err);
+    cl_uint zero[2] = {0, 0};
+    cl_mem outBuf = clCreateBuffer(ctx, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR,
+                                   sizeof(zero), zero, &err2);
+    if (err != CL_SUCCESS || err2 != CL_SUCCESS) {
+        if (err == CL_SUCCESS) clReleaseMemObject(paramsBuf);
+        if (err2 == CL_SUCCESS) clReleaseMemObject(outBuf);
+        clReleaseKernel(kern);
+        clReleaseProgram(prog);
+        clReleaseCommandQueue(queue);
+        clReleaseContext(ctx);
+        return NULL;
+    }
 
-    int zero = 0;
-    cl_mem matchFoundBuf = clCreateBuffer(ctx, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR,
-                                          sizeof(int), &zero, &err);
-    cl_ulong zeroCounter = 0;
-    cl_mem matchCounterBuf = clCreateBuffer(ctx, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR,
-                                            sizeof(cl_ulong), &zeroCounter, &err);
-
-    // Set static kernel args
-    clSetKernelArg(kern, 0, sizeof(cl_mem), &destBuf);
-    // arg 1 (counter_base) set per batch
-    cl_uint pl = (cl_uint)prefixLen;
-    clSetKernelArg(kern, 2, sizeof(cl_uint), &pl);
-    clSetKernelArg(kern, 3, sizeof(cl_mem), &prefixBuf);
-    clSetKernelArg(kern, 4, sizeof(cl_mem), &matchFoundBuf);
-    clSetKernelArg(kern, 5, sizeof(cl_mem), &matchCounterBuf);
+    clSetKernelArg(kern, 0, sizeof(cl_mem), &paramsBuf);
+    clSetKernelArg(kern, 1, sizeof(cl_mem), &outBuf);
 
     OpenCLWorker* w = (OpenCLWorker*)calloc(1, sizeof(OpenCLWorker));
     w->context = ctx;
     w->queue = queue;
     w->kernel = kern;
     w->program = prog;
-    w->destBuf = destBuf;
-    w->prefixBuf = prefixBuf;
-    w->matchFoundBuf = matchFoundBuf;
-    w->matchCounterBuf = matchCounterBuf;
-    w->batchSize = (cl_ulong)batchSize;
-    w->prefixLen = prefixLen;
+    w->paramsBuf = paramsBuf;
+    w->outBuf = outBuf;
     return w;
 }
 
-unsigned long oclRunBatch(void* handle, unsigned long counterStart,
-                          int* matchFound, unsigned long* matchCounter) {
+// Runs count kernel threads with the given OCL_PARAM_WORDS parameters.
+// Sets *found to nonzero if a thread matched and *nonce to its nonce.
+// Returns 1 on success, 0 on error.
+int oclRunBatch(void* handle, const unsigned int* params, unsigned int count,
+                unsigned int* found, unsigned int* nonce) {
     OpenCLWorker* w = (OpenCLWorker*)handle;
     if (!w) return 0;
 
-    // Reset match_found
-    int zero = 0;
-    clEnqueueWriteBuffer(w->queue, w->matchFoundBuf, CL_TRUE, 0, sizeof(int), &zero, 0, NULL, NULL);
-
-    // Set counter_base arg
-    cl_ulong cb = (cl_ulong)counterStart;
-    clSetKernelArg(w->kernel, 1, sizeof(cl_ulong), &cb);
-
-    // Dispatch
-    size_t globalSize = (size_t)w->batchSize;
-    cl_int err = clEnqueueNDRangeKernel(w->queue, w->kernel, 1, NULL, &globalSize, NULL, 0, NULL, NULL);
+    cl_int err = clEnqueueWriteBuffer(w->queue, w->paramsBuf, CL_TRUE, 0,
+                                      OCL_PARAM_WORDS * sizeof(cl_uint), params, 0, NULL, NULL);
     if (err != CL_SUCCESS) return 0;
 
-    clFinish(w->queue);
+    // Reset the found flag if the last batch set it
+    cl_uint out[2] = {0, 0};
+    if (w->outDirty) {
+        err = clEnqueueWriteBuffer(w->queue, w->outBuf, CL_TRUE, 0, sizeof(out), out, 0, NULL, NULL);
+        if (err != CL_SUCCESS) return 0;
+        w->outDirty = 0;
+    }
 
-    // Read results
-    int mf = 0;
-    cl_ulong mc = 0;
-    clEnqueueReadBuffer(w->queue, w->matchFoundBuf, CL_TRUE, 0, sizeof(int), &mf, 0, NULL, NULL);
-    clEnqueueReadBuffer(w->queue, w->matchCounterBuf, CL_TRUE, 0, sizeof(cl_ulong), &mc, 0, NULL, NULL);
+    // Dispatch
+    size_t globalSize = (size_t)count;
+    err = clEnqueueNDRangeKernel(w->queue, w->kernel, 1, NULL, &globalSize, NULL, 0, NULL, NULL);
+    if (err != CL_SUCCESS) return 0;
 
-    *matchFound = mf;
-    *matchCounter = (unsigned long)mc;
-    return (unsigned long)w->batchSize;
+    // Read results; the blocking read waits for the kernel to finish
+    err = clEnqueueReadBuffer(w->queue, w->outBuf, CL_TRUE, 0, sizeof(out), out, 0, NULL, NULL);
+    if (err != CL_SUCCESS) return 0;
+
+    w->outDirty = out[0] != 0;
+    *found = out[0];
+    *nonce = out[1];
+    return 1;
 }
 
 void oclFreeWorker(void* handle) {
     OpenCLWorker* w = (OpenCLWorker*)handle;
     if (!w) return;
-    clReleaseMemObject(w->matchCounterBuf);
-    clReleaseMemObject(w->matchFoundBuf);
-    clReleaseMemObject(w->prefixBuf);
-    clReleaseMemObject(w->destBuf);
+    clReleaseMemObject(w->outBuf);
+    clReleaseMemObject(w->paramsBuf);
     clReleaseKernel(w->kernel);
     clReleaseProgram(w->program);
     clReleaseCommandQueue(w->queue);
@@ -483,49 +367,42 @@ func ProbeMain(arg string) int {
 	return 1
 }
 
+// openclKernelHead opens the OpenCL C source; the shared kernel body follows it.
+const openclKernelHead = `#define ROTR(x, n) rotate((uint)(x), (uint)(32 - (n)))
+` + kernelMacros + `
+__kernel void vanity_search(__global const uint* p, __global uint* out) {
+    const uint gid = (uint)get_global_id(0);
+`
+
 // NewWorker creates a GPU worker using OpenCL compute.
 func NewWorker(cfg WorkerConfig) (*Worker, error) {
 	if !Available() {
 		return nil, fmt.Errorf("no OpenCL GPU available")
 	}
 
-	cPrefix := C.CString(cfg.Prefix)
-	defer C.free(unsafe.Pointer(cPrefix))
+	return newWorker(cfg, func(kernelBody string) (workerImpl, error) {
+		cSource := C.CString(openclKernelHead + kernelBody + "}\n")
+		defer C.free(unsafe.Pointer(cSource))
 
-	handle := C.oclNewWorker(
-		C.int(cfg.DeviceIndex),
-		(*C.uchar)(unsafe.Pointer(&cfg.Template[0])),
-		cPrefix,
-		C.int(len(cfg.Prefix)),
-		C.ulong(cfg.BatchSize),
-	)
-	if handle == nil {
-		return nil, fmt.Errorf("failed to create OpenCL compute pipeline")
-	}
-
-	return &Worker{
-		impl: &openclWorker{handle: handle},
-	}, nil
+		handle := C.oclNewWorker(C.int(cfg.DeviceIndex), cSource)
+		if handle == nil {
+			return nil, fmt.Errorf("failed to create OpenCL compute pipeline")
+		}
+		return &openclWorker{handle: handle}, nil
+	})
 }
 
 type openclWorker struct {
 	handle unsafe.Pointer
 }
 
-func (w *openclWorker) runBatch(counterStart uint64) (BatchResult, error) {
-	var matchFound C.int
-	var matchCounter C.ulong
+func (w *openclWorker) runBatch(params *[paramsLength]uint32, threads uint32) (bool, uint32, error) {
+	var found, nonce C.uint
 
-	checked := C.oclRunBatch(w.handle, C.ulong(counterStart), &matchFound, &matchCounter)
-	if checked == 0 {
-		return BatchResult{}, fmt.Errorf("OpenCL kernel execution failed")
+	if C.oclRunBatch(w.handle, (*C.uint)(unsafe.Pointer(&params[0])), C.uint(threads), &found, &nonce) == 0 {
+		return false, 0, fmt.Errorf("OpenCL kernel execution failed")
 	}
-
-	return BatchResult{
-		Found:        matchFound != 0,
-		MatchCounter: uint64(matchCounter),
-		Checked:      uint64(checked),
-	}, nil
+	return found != 0, uint32(nonce), nil
 }
 
 func (w *openclWorker) close() {

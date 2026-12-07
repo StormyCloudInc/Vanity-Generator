@@ -44,49 +44,48 @@ func ListDevices() ([]Device, error) {
 // ProbeMain is a no-op on Metal; device probing is only needed for OpenCL.
 func ProbeMain(string) int { return 0 }
 
+// metalKernelHead opens the Metal Shading Language source; the shared kernel
+// body follows it.
+const metalKernelHead = `#include <metal_stdlib>
+using namespace metal;
+#define ROTR(x, n) rotate((x), (uint)(32 - (n)))
+` + kernelMacros + `
+kernel void vanity_search(
+    device const uint* p [[buffer(0)]],
+    device uint* out [[buffer(1)]],
+    uint gid [[thread_position_in_grid]]
+) {
+`
+
 // NewWorker creates a GPU worker using Metal compute shaders.
 func NewWorker(cfg WorkerConfig) (*Worker, error) {
 	if !Available() {
 		return nil, fmt.Errorf("no Metal GPU available")
 	}
 
-	cPrefix := C.CString(cfg.Prefix)
-	defer C.free(unsafe.Pointer(cPrefix))
+	return newWorker(cfg, func(kernelBody string) (workerImpl, error) {
+		cSource := C.CString(metalKernelHead + kernelBody + "}\n")
+		defer C.free(unsafe.Pointer(cSource))
 
-	handle := C.metalNewWorker(
-		C.int(cfg.DeviceIndex),
-		(*C.uchar)(unsafe.Pointer(&cfg.Template[0])),
-		cPrefix,
-		C.int(len(cfg.Prefix)),
-		C.ulong(cfg.BatchSize),
-	)
-	if handle == nil {
-		return nil, fmt.Errorf("failed to create Metal compute pipeline")
-	}
-
-	return &Worker{
-		impl: &metalWorker{handle: handle},
-	}, nil
+		handle := C.metalNewWorker(C.int(cfg.DeviceIndex), cSource)
+		if handle == nil {
+			return nil, fmt.Errorf("failed to create Metal compute pipeline")
+		}
+		return &metalWorker{handle: handle}, nil
+	})
 }
 
 type metalWorker struct {
 	handle unsafe.Pointer
 }
 
-func (w *metalWorker) runBatch(counterStart uint64) (BatchResult, error) {
-	var matchFound C.int
-	var matchCounter C.ulong
+func (w *metalWorker) runBatch(params *[paramsLength]uint32, threads uint32) (bool, uint32, error) {
+	var found, nonce C.uint
 
-	checked := C.metalRunBatch(w.handle, C.ulong(counterStart), &matchFound, &matchCounter)
-	if checked == 0 {
-		return BatchResult{}, fmt.Errorf("Metal kernel execution failed")
+	if C.metalRunBatch(w.handle, (*C.uint)(unsafe.Pointer(&params[0])), C.uint(threads), &found, &nonce) == 0 {
+		return false, 0, fmt.Errorf("Metal kernel execution failed")
 	}
-
-	return BatchResult{
-		Found:        matchFound != 0,
-		MatchCounter: uint64(matchCounter),
-		Checked:      uint64(checked),
-	}, nil
+	return found != 0, uint32(nonce), nil
 }
 
 func (w *metalWorker) close() {

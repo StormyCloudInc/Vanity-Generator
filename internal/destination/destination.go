@@ -26,10 +26,14 @@ const (
 	SigTypeEdDSASHA512Ed25519 = 7
 	CryptoTypeElGamal       = 0
 
-	// CounterOffset is where the search counter is stored: in the signing key
-	// padding, at the start of the sixth SHA-256 block. Everything before it
+	// tailOffset is the start of the sixth SHA-256 block. Everything before it
 	// stays fixed during a search, so those five blocks are hashed only once.
-	CounterOffset = 320
+	tailOffset = 320
+
+	// CounterOffset is where the search counter is stored: the last 8 bytes of
+	// the signing key padding. Sitting as late in the sixth block as it can,
+	// it lets a GPU search also skip the first rounds of that block.
+	CounterOffset = EncryptionKeySize + SigningKeyPadding - 8 // 344
 )
 
 const b32Alphabet = "abcdefghijklmnopqrstuvwxyz234567"
@@ -103,13 +107,13 @@ func (d *Destination) FullB32Address() string {
 // SetCounter embeds a counter into the signing key padding to produce a
 // different destination hash without regenerating the Ed25519 signing key.
 func (d *Destination) SetCounter(counter uint64) {
-	binary.LittleEndian.PutUint64(d.Raw[CounterOffset:CounterOffset+8], counter)
+	binary.BigEndian.PutUint64(d.Raw[CounterOffset:CounterOffset+8], counter)
 }
 
 // SearchTemplate describes the destination for a GPU search: the SHA-256 state
-// after the blocks before CounterOffset (8 words), then the remaining two
-// blocks, padded, as big-endian message words (32 words). The counter occupies
-// the first two message words.
+// after the first five blocks (8 words), then the remaining two blocks, padded,
+// as big-endian message words (32 words). The counter is message words 6 and
+// 7, high half first.
 func (d *Destination) SearchTemplate() [40]uint32 {
 	var t [40]uint32
 
@@ -121,7 +125,7 @@ func (d *Destination) SearchTemplate() [40]uint32 {
 
 	// SHA-256 padding: 0x80, zeros, then the message length in bits
 	var tail [128]byte
-	n := copy(tail[:], d.Raw[CounterOffset:])
+	n := copy(tail[:], d.Raw[tailOffset:])
 	tail[n] = 0x80
 	binary.BigEndian.PutUint64(tail[120:], DestinationSize*8)
 	for i := 0; i < 32; i++ {
@@ -130,10 +134,10 @@ func (d *Destination) SearchTemplate() [40]uint32 {
 	return t
 }
 
-// midstate returns the marshaled SHA-256 state after the bytes before CounterOffset.
+// midstate returns the marshaled SHA-256 state after the bytes before tailOffset.
 func (d *Destination) midstate() []byte {
 	h := sha256.New()
-	h.Write(d.Raw[:CounterOffset])
+	h.Write(d.Raw[:tailOffset])
 	state, err := h.(encoding.BinaryMarshaler).MarshalBinary()
 	if err != nil {
 		panic("destination: marshaling SHA-256 state: " + err.Error())
@@ -154,7 +158,7 @@ type Searcher struct {
 }
 
 // NewSearcher prepares a search of d for any of the given lowercase prefixes.
-// The bytes of d before CounterOffset must not change while it is in use.
+// The bytes of d outside the counter must not change while it is in use.
 func (d *Destination) NewSearcher(prefixes []string) *Searcher {
 	h := sha256.New()
 	s := &Searcher{
@@ -176,7 +180,7 @@ func (s *Searcher) Check(counter uint64) bool {
 	if err := s.restore.UnmarshalBinary(s.state); err != nil {
 		panic("destination: restoring SHA-256 state: " + err.Error())
 	}
-	s.h.Write(s.dest.Raw[CounterOffset:])
+	s.h.Write(s.dest.Raw[tailOffset:])
 	sum := s.h.Sum(s.sum[:0])
 	for i := range s.prefixes {
 		if s.prefixes[i].Match(sum) {

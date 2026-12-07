@@ -82,9 +82,9 @@ func TestSearchTemplate(t *testing.T) {
 		d.SetCounter(counter)
 		tmpl := d.SearchTemplate()
 
-		// The counter is the first two message words, byte-swapped
-		if tmpl[8] != bits.ReverseBytes32(uint32(counter)) || tmpl[9] != bits.ReverseBytes32(uint32(counter>>32)) {
-			t.Fatalf("counter %#x not at the start of the template tail", counter)
+		// The counter is message words 6 and 7 of the first block
+		if tmpl[14] != uint32(counter>>32) || tmpl[15] != uint32(counter) {
+			t.Fatalf("counter %#x not in words 6 and 7 of the template tail", counter)
 		}
 
 		var state [8]uint32

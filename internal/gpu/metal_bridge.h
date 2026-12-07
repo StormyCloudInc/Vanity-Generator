@@ -10,20 +10,20 @@ int metalAvailable(void);
 // Caller must free each string and the array itself.
 char** metalListDevices(int* count);
 
-// Creates a new Metal compute worker. Returns an opaque handle, or NULL on failure.
-// destTemplate: search template, 40 uint32 words (SHA-256 state after the
-//   destination's first five blocks, then its last two padded blocks)
-// prefix: target base32 prefix string
-// prefixLen: length of prefix
-// batchSize: number of hashes per dispatch
-void* metalNewWorker(int deviceIndex, const unsigned char* destTemplate,
-                     const char* prefix, int prefixLen, unsigned long batchSize);
+// Number of 32-bit words in the parameter buffer passed with every batch.
+#define METAL_PARAM_WORDS 52
 
-// Runs one batch starting at counterStart.
-// Sets *matchFound to 1 if a match was found, *matchCounter to the matching counter.
-// Returns the number of hashes computed (batchSize), or 0 on error.
-unsigned long metalRunBatch(void* handle, unsigned long counterStart,
-                            int* matchFound, unsigned long* matchCounter);
+// Creates a new Metal compute worker. Returns an opaque handle, or NULL on failure.
+// source: Metal Shading Language source defining the kernel "vanity_search",
+//   which takes the parameter buffer (buffer 0) and a two-word result buffer
+//   (buffer 1: found flag, matching nonce)
+void* metalNewWorker(int deviceIndex, const char* source);
+
+// Runs count kernel threads with the given METAL_PARAM_WORDS parameters.
+// Sets *found to nonzero if a thread matched and *nonce to its nonce.
+// Returns 1 on success, 0 on error.
+int metalRunBatch(void* handle, const unsigned int* params, unsigned int count,
+                  unsigned int* found, unsigned int* nonce);
 
 // Releases all GPU resources.
 void metalFreeWorker(void* handle);

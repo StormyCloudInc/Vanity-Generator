@@ -189,12 +189,10 @@ func (g *Generator) gpuWorker(ctx context.Context, totalChecked *atomic.Uint64, 
 	// Save the original template — the GPU kernel uses this for all batches.
 	origRaw := i2pCand.Dest.Raw
 
-	batchSize := uint64(1 << 22) // ~4M hashes per dispatch
 	gpuW, err := gpu.NewWorker(gpu.WorkerConfig{
 		DeviceIndex: g.gpuDevice,
 		Template:    i2pCand.Dest.SearchTemplate(),
 		Prefix:      g.shortestPrefix(),
-		BatchSize:   batchSize,
 	})
 	if err != nil {
 		return // GPU unavailable, CPU workers continue

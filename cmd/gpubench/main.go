@@ -20,34 +20,55 @@ func main() {
 	}
 
 	seconds := flag.Int("seconds", 10, "how long to measure each device")
+	backend := flag.String("backend", "", "test only this backend: metal, opencl or hip (default: all)")
 	only := flag.Int("device", -1, "index of the one device to test (default: all)")
 	flag.Parse()
 
-	devices, err := gpu.ListDevices()
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "listing devices:", err)
-		os.Exit(1)
+	// A backend that is not wanted is not started at all
+	wanted := func(name string) bool {
+		return *backend == "" || strings.EqualFold(*backend, name)
 	}
-	if len(devices) == 0 {
+	var targets []target
+	if wanted("metal") || wanted("opencl") {
+		devices, err := gpu.ListDevices()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "listing devices:", err)
+		}
+		for _, d := range devices {
+			targets = append(targets, target{d, gpu.NewWorker})
+		}
+	}
+	if wanted("hip") {
+		devices, err := gpu.ListHIPDevices()
+		if err != nil && strings.EqualFold(*backend, "hip") {
+			fmt.Fprintln(os.Stderr, "HIP:", err)
+		} else if err != nil {
+			fmt.Println("HIP not used:", err)
+		}
+		for _, d := range devices {
+			targets = append(targets, target{d, gpu.NewHIPWorker})
+		}
+	}
+	if len(targets) == 0 {
 		fmt.Fprintln(os.Stderr, "no usable GPU device found")
 		os.Exit(1)
 	}
-	for _, d := range devices {
-		fmt.Printf("device %d: %s (%s)\n", d.Index, d.Name, d.Backend)
+	for _, t := range targets {
+		fmt.Printf("%s device %d: %s\n", t.Backend, t.Index, t.Name)
 	}
 
 	failed := false
-	for _, d := range devices {
-		if *only >= 0 && d.Index != *only {
+	for _, t := range targets {
+		if !wanted(t.Backend) || *only >= 0 && t.Index != *only {
 			continue
 		}
-		fmt.Printf("\ndevice %d: %s\n", d.Index, d.Name)
-		if err := verify(d.Index); err != nil {
+		fmt.Printf("\n%s device %d: %s\n", t.Backend, t.Index, t.Name)
+		if err := t.verify(); err != nil {
 			fmt.Println("  check FAILED:", err)
 			failed = true
 			continue
 		}
-		if err := measure(d.Index, time.Duration(*seconds)*time.Second); err != nil {
+		if err := t.measure(time.Duration(*seconds) * time.Second); err != nil {
 			fmt.Println("  speed FAILED:", err)
 			failed = true
 		}
@@ -57,16 +78,22 @@ func main() {
 	}
 }
 
+// target is a device together with the backend to run it with.
+type target struct {
+	gpu.Device
+	newWorker func(gpu.WorkerConfig) (*gpu.Worker, error)
+}
+
 // verify searches for a short prefix and checks every match the GPU reports
 // against the address computed on the CPU.
-func verify(device int) error {
+func (t target) verify() error {
 	const prefix, wanted, limit = "aaaa", 8, 1 << 30
 
 	dest, err := destination.NewRandom()
 	if err != nil {
 		return err
 	}
-	w, err := gpu.NewWorker(gpu.WorkerConfig{DeviceIndex: device, Template: dest.SearchTemplate(), Prefix: prefix})
+	w, err := t.newWorker(gpu.WorkerConfig{DeviceIndex: t.Index, Template: dest.SearchTemplate(), Prefix: prefix})
 	if err != nil {
 		return err
 	}
@@ -99,12 +126,12 @@ func verify(device int) error {
 }
 
 // measure runs a search that will not finish and reports its speed.
-func measure(device int, duration time.Duration) error {
+func (t target) measure(duration time.Duration) error {
 	dest, err := destination.NewRandom()
 	if err != nil {
 		return err
 	}
-	w, err := gpu.NewWorker(gpu.WorkerConfig{DeviceIndex: device, Template: dest.SearchTemplate(), Prefix: "zzzzzzzzzzzz"})
+	w, err := t.newWorker(gpu.WorkerConfig{DeviceIndex: t.Index, Template: dest.SearchTemplate(), Prefix: "zzzzzzzzzzzz"})
 	if err != nil {
 		return err
 	}

@@ -2,7 +2,7 @@ name: Test GPU Build
 
 on:
   push:
-    branches: ['gpu-support', 'amd-gpu-support']
+    branches: ['gpu-support', 'amd-gpu-support', 'faster-i2p-gpu']
 
 jobs:
   build-linux-gpu:
@@ -39,6 +39,40 @@ jobs:
         with:
           name: vanitygenerator-linux-gpu-test
           path: vanitygenerator
+
+  # Terminal benchmark for GPU servers with no display. Built on an older
+  # Ubuntu so that it also runs on distributions with an older glibc.
+  build-linux-gpubench:
+    runs-on: ubuntu-latest
+    container: ubuntu:22.04
+
+    steps:
+      - name: Install dependencies
+        run: |
+          apt-get update
+          apt-get install -y gcc ca-certificates ocl-icd-opencl-dev
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+
+      - name: Build gpubench
+        env:
+          GOOS: linux
+          GOARCH: amd64
+          CGO_ENABLED: 1
+        run: |
+          go version
+          go build -buildvcs=false -ldflags "-s -w" -o gpubench ./cmd/gpubench
+          ls -la gpubench
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gpubench-linux
+          path: gpubench
 
   build-macos-gpu:
     runs-on: [self-hosted, macOS]

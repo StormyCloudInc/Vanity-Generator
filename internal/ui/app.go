@@ -346,15 +346,7 @@ func Run(w *app.Window) error {
 			newPrefix := strings.ToLower(c.prefixEditor.Text())
 			if newPrefix != s.prefix {
 				s.prefix = newPrefix
-				// Parse comma-separated prefixes
-				var parsed []string
-				for _, p := range strings.Split(newPrefix, ",") {
-					p = strings.TrimSpace(p)
-					if p != "" {
-						parsed = append(parsed, p)
-					}
-				}
-				s.prefixes = parsed
+				s.prefixes = parsePatterns(newPrefix)
 				s.updateEstimate()
 			}
 
@@ -403,23 +395,54 @@ func Run(w *app.Window) error {
 
 // --- State methods ---
 
-func (s *state) updateEstimate() {
-	// Find shortest valid prefix for estimate
-	shortestLen := 0
+// parsePatterns splits raw input on commas, semicolons, or whitespace and deduplicates.
+func parsePatterns(raw string) []string {
+	fields := strings.FieldsFunc(strings.ToLower(raw), func(r rune) bool {
+		return r == ',' || r == ';' || r == ' ' || r == '\t' || r == '\n' || r == '\r'
+	})
+	seen := make(map[string]struct{}, len(fields))
+	out := make([]string, 0, len(fields))
+	for _, p := range fields {
+		if _, dup := seen[p]; dup {
+			continue
+		}
+		seen[p] = struct{}{}
+		out = append(out, p)
+	}
+	return out
+}
+
+// combinedAttempts returns the expected number of attempts to match ANY of the
+// configured valid prefixes, accounting for their combined hit probability.
+func (s *state) combinedAttempts() float64 {
+	totalProb := 0.0
 	for _, p := range s.prefixes {
-		if s.scheme.ValidatePrefix(p) == nil {
-			if shortestLen == 0 || len(p) < shortestLen {
-				shortestLen = len(p)
-			}
+		if s.scheme.ValidatePrefix(p) != nil {
+			continue
+		}
+		a := s.scheme.EstimateAttempts(len(p))
+		if a > 0 {
+			totalProb += 1.0 / a
 		}
 	}
-	if shortestLen == 0 {
+	if totalProb <= 0 {
+		return 0
+	}
+	attempts := 1.0 / totalProb
+	if attempts < 1 {
+		return 1
+	}
+	return attempts
+}
+
+func (s *state) updateEstimate() {
+	attempts := s.combinedAttempts()
+	if attempts == 0 {
 		s.mu.Lock()
 		s.estimate = "Awaiting input..."
 		s.mu.Unlock()
 		return
 	}
-	attempts := s.scheme.EstimateAttempts(shortestLen)
 
 	// Prefer the speed this machine actually reached with the same setup
 	s.mu.Lock()

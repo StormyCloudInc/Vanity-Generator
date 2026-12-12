@@ -516,16 +516,16 @@ func prefixHint(s *state) (msg string, isErr bool) {
 	}
 	switch n := len(s.prefixes); n {
 	case 0:
-		return "Separate several prefixes with commas", false
+		return "Separate multiple prefixes with commas or spaces", false
 	case 1:
 		l := len(s.prefixes[0])
 		unit := "characters"
 		if l == 1 {
 			unit = "character"
 		}
-		return fmt.Sprintf("%d %s · ~%s attempts", l, unit, formatAttempts(s.scheme.EstimateAttempts(l))), false
+		return fmt.Sprintf("%d %s · ~%s attempts", l, unit, formatAttempts(s.combinedAttempts())), false
 	default:
-		return fmt.Sprintf("%d prefixes", n), false
+		return fmt.Sprintf("%d prefixes · ~%s attempts", n, formatAttempts(s.combinedAttempts())), false
 	}
 }
 
@@ -548,7 +548,7 @@ func layoutPrefixField(gtx layout.Context, th *material.Theme, s *state, c *cont
 					if used == 0 {
 						used = len(hint)
 					}
-					if !strings.Contains(typed, ",") {
+					if !strings.ContainsAny(typed, ",; \t\n\r") {
 						cell := monoCellWidth(gtx, th, fnt, size)
 						suffix := s.scheme.Suffix()
 						dots := int(float32(gtx.Constraints.Max.X)/cell) - used - len(suffix)

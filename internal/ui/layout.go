@@ -40,8 +40,9 @@ type controls struct {
 	saveBtn       widget.Clickable
 	copyBtn       widget.Clickable
 	coreSlider    widget.Float
-	gpuToggle     widget.Bool
-	endlessToggle widget.Bool
+	gpuToggle           widget.Bool
+	endlessToggle       widget.Bool
+	continueOtherToggle widget.Bool
 	netI2PBtn     widget.Clickable
 	netTorBtn     widget.Clickable
 	scrollList    widget.List
@@ -634,6 +635,23 @@ func layoutComputePanel(gtx layout.Context, th *material.Theme, s *state, c *con
 			layout.Rigid(hspace(16)),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return toggle(gtx, &c.endlessToggle)
+			}),
+		)
+	})
+	// Continue searching on the other network after a match
+	otherLabel := "Continue searching for Tor domain after match"
+	if s.network == address.NetworkTorV3 {
+		otherLabel = "Continue searching for I2P domain after match"
+	}
+	rows = append(rows, func(gtx layout.Context) layout.Dimensions {
+		return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+			layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+				gtx.Constraints.Min.X = gtx.Constraints.Max.X
+				return uiLabel(th, 14, otherLabel, colorText, font.SemiBold).Layout(gtx)
+			}),
+			layout.Rigid(hspace(16)),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return toggle(gtx, &c.continueOtherToggle)
 			}),
 		)
 	})

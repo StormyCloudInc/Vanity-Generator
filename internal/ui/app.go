@@ -41,8 +41,11 @@ type state struct {
 	result        string
 	results       []generator.Result // all found results (endless mode)
 	lastResult    *generator.Result
-	endless       bool // keep searching after first match
-	saved         bool // true after results have been saved
+	endless            bool // keep searching after first match
+	continueOther      bool // after match, switch to the other network and search with the same prefix
+	pendingOtherSearch bool // signals UI loop to switch network and start next search
+	searchID           uint64
+	saved              bool // true after results have been saved
 	cancel        context.CancelFunc
 	gen           *generator.Generator
 
@@ -171,6 +174,31 @@ func Run(w *app.Window) error {
 			winW = int(e.Metric.PxToDp(e.Size.X) + 0.5)
 			winH = int(e.Metric.PxToDp(e.Size.Y) + 0.5)
 			gtx := app.NewContext(&ops, e)
+
+			// Handle automatic handoff to the other network after a match
+			s.mu.Lock()
+			doOther := s.pendingOtherSearch
+			s.pendingOtherSearch = false
+			s.mu.Unlock()
+			if doOther {
+				if s.hasUnsavedResults() {
+					s.save()
+				}
+				otherNet := address.NetworkTorV3
+				if s.network == address.NetworkTorV3 {
+					otherNet = address.NetworkI2P
+				}
+				s.continueOther = false
+				c.continueOtherToggle.Value = false
+				s.switchNetwork(otherNet)
+				if s.canStart() {
+					s.start(w)
+				} else {
+					s.mu.Lock()
+					s.status = fmt.Sprintf("Prefix invalid for %s", otherNet)
+					s.mu.Unlock()
+				}
+			}
 
 			// Handle update banner buttons
 			if c.updateBannerBtn.Clicked(gtx) {
@@ -343,6 +371,11 @@ func Run(w *app.Window) error {
 				s.endless = c.endlessToggle.Value
 			}
 
+			// Sync continue-to-other-network toggle
+			if !s.running && c.continueOtherToggle.Value != s.continueOther {
+				s.continueOther = c.continueOtherToggle.Value
+			}
+
 			newPrefix := strings.ToLower(c.prefixEditor.Text())
 			if newPrefix != s.prefix {
 				s.prefix = newPrefix
@@ -462,19 +495,29 @@ func (s *state) defaultSpeed() float64 {
 	}
 }
 
-func (s *state) start(w *app.Window) {
-	// Validate all prefixes
+func (s *state) canStart() bool {
 	if len(s.prefixes) == 0 {
-		return
+		return false
 	}
 	for _, p := range s.prefixes {
 		if s.scheme.ValidatePrefix(p) != nil {
-			return
+			return false
 		}
+	}
+	return true
+}
+
+func (s *state) start(w *app.Window) {
+	// Validate all prefixes
+	if !s.canStart() {
+		return
 	}
 
 	s.mu.Lock()
+	s.searchID++
+	myID := s.searchID
 	s.running = true
+	s.pendingOtherSearch = false
 	s.status = "Searching..."
 	s.speed = ""
 	s.elapsed = ""
@@ -494,6 +537,7 @@ func (s *state) start(w *app.Window) {
 	}
 	gen := generator.New(s.scheme, s.prefixes, s.cores, s.useGPU, gpuDeviceIndex)
 	speedKey := s.speedKey()
+	continueOther := s.continueOther
 	ctx, cancel := context.WithCancel(context.Background())
 
 	s.mu.Lock()
@@ -506,6 +550,10 @@ func (s *state) start(w *app.Window) {
 	go func() {
 		for stats := range statsCh {
 			s.mu.Lock()
+			if s.searchID != myID {
+				s.mu.Unlock()
+				return
+			}
 			s.speed = formatNumber(stats.KeysPerSec)
 			s.elapsed = formatDuration(stats.Elapsed)
 			s.checked = formatUint(stats.Checked)
@@ -526,6 +574,10 @@ func (s *state) start(w *app.Window) {
 		const maxResults = 100
 		for result := range resultCh {
 			s.mu.Lock()
+			if s.searchID != myID {
+				s.mu.Unlock()
+				return
+			}
 			s.results = append(s.results, result)
 			s.lastResult = &s.results[len(s.results)-1]
 			s.result = result.Address
@@ -542,10 +594,16 @@ func (s *state) start(w *app.Window) {
 					s.running = false
 				}
 			}
+			done := !endless || hitLimit
+			if done && continueOther {
+				s.pendingOtherSearch = true
+			}
 			s.mu.Unlock()
-			if !endless || hitLimit {
+			if done {
 				cancel()
 				s.updateEstimate()
+				w.Invalidate()
+				return
 			}
 			w.Invalidate()
 		}
@@ -555,6 +613,7 @@ func (s *state) start(w *app.Window) {
 func (s *state) stop() {
 	s.mu.Lock()
 	s.running = false
+	s.pendingOtherSearch = false
 	count := len(s.results)
 	if count > 0 {
 		s.status = fmt.Sprintf("Stopped — %d match(es) found", count)

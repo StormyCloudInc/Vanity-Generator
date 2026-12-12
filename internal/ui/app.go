@@ -435,13 +435,29 @@ func (s *state) combinedAttempts() float64 {
 	return attempts
 }
 
+func formatEstSeconds(seconds float64) string {
+	if seconds < 1 {
+		return "< 1s"
+	}
+	return "~" + formatDuration(time.Duration(seconds*float64(time.Second)))
+}
+
 func (s *state) updateEstimate() {
-	attempts := s.combinedAttempts()
-	if attempts == 0 {
+	anyAttempts := s.combinedAttempts()
+	if anyAttempts == 0 {
 		s.mu.Lock()
 		s.estimate = "Awaiting input..."
 		s.mu.Unlock()
 		return
+	}
+
+	maxAttempts := 0.0
+	for _, p := range s.prefixes {
+		if s.scheme.ValidatePrefix(p) == nil {
+			if a := s.scheme.EstimateAttempts(len(p)); a > maxAttempts {
+				maxAttempts = a
+			}
+		}
 	}
 
 	// Prefer the speed this machine actually reached with the same setup
@@ -452,13 +468,14 @@ func (s *state) updateEstimate() {
 		keysPerSec = s.defaultSpeed()
 	}
 
-	seconds := attempts / keysPerSec
-	s.mu.Lock()
-	if seconds < 1 {
-		s.estimate = "< 1 second"
-	} else {
-		s.estimate = "~" + formatDuration(time.Duration(seconds*float64(time.Second)))
+	anyEst := formatEstSeconds(anyAttempts / keysPerSec)
+	maxEst := formatEstSeconds(maxAttempts / keysPerSec)
+	est := anyEst
+	if len(s.prefixes) > 1 && maxEst != anyEst {
+		est = anyEst + " – " + maxEst
 	}
+	s.mu.Lock()
+	s.estimate = est
 	s.mu.Unlock()
 }
 

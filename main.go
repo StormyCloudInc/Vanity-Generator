@@ -140,11 +140,23 @@ func runCLI(networkName, rawPrefixes string, cores int, useGPU, endless bool, ou
 	found := 0
 	for res := range resultCh {
 		found++
+		targetDir := outDir
+		base := strings.TrimSuffix(strings.TrimSuffix(res.Address, ".b32.i2p"), ".onion")
+		bestPat := ""
+		for _, p := range patterns {
+			if len(p) > len(bestPat) && strings.HasPrefix(base, p) {
+				bestPat = p
+			}
+		}
+		if bestPat != "" {
+			targetDir = filepath.Join(outDir, bestPat)
+			_ = os.MkdirAll(targetDir, 0700)
+		}
 		var savePath string
 		if net == address.NetworkTorV3 {
-			savePath = filepath.Join(outDir, res.Address)
+			savePath = filepath.Join(targetDir, res.Address)
 		} else {
-			savePath = filepath.Join(outDir, res.Address+".dat")
+			savePath = filepath.Join(targetDir, res.Address+".dat")
 		}
 		if err := res.Candidate.SaveKeys(savePath); err != nil {
 			fmt.Fprintf(os.Stderr, "\nerror saving %s: %v\n", res.Address, err)

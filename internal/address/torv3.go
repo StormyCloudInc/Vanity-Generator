@@ -1,12 +1,14 @@
 package address
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha512"
 	"encoding/base32"
 	"encoding/binary"
 	"fmt"
+	"hash"
 	"os"
 	"path/filepath"
 	"strings"
@@ -173,23 +175,44 @@ const maxFastPrefix = 49
 // whole batch first and then inverts all of the points' Z coordinates with a
 // single inversion (Montgomery's trick).
 type TorV3Searcher struct {
-	cand     *TorV3Candidate
-	prefixes []string
-	fast     []destination.PrefixBits // prefixes cut to maxFastPrefix characters
+	cand       *TorV3Candidate
+	prefixes   []string
+	patBytes   [][]byte
+	mode       MatchMode
+	fast       []destination.PrefixBits // prefixes cut to maxFastPrefix characters
+	sha3Hasher hash.Hash                // reused for Suffix checksums (zero alloc)
 
 	batchScalar *edwards25519.Scalar // scalar = TorV3BatchSize
 
-	// Per-batch scratch: each point's Y and Z, and the running product of the Zs
-	y, z, prod [TorV3BatchSize]field.Element
-	hits       []int
+	// Per-batch scratch: each point's X, Y and Z, and the running product of the Zs
+	x, y, z, prod [TorV3BatchSize]field.Element
+	hits          []int
 }
 
-// NewSearcher prepares a search from c's current key for any of the given
+// NewSearcher prepares a prefix search from c's current key for any of the given
 // lowercase prefixes. The searcher advances c as it goes.
 func (c *TorV3Candidate) NewSearcher(prefixes []string) *TorV3Searcher {
-	s := &TorV3Searcher{cand: c, prefixes: prefixes}
-	for _, p := range prefixes {
-		s.fast = append(s.fast, destination.NewPrefixBits(p[:min(len(p), maxFastPrefix)]))
+	return c.NewSearcherWithMode(prefixes, MatchPrefix)
+}
+
+// NewSearcherWithMode prepares a search from c's current key using the given
+// MatchMode (prefix, suffix, or contains). The searcher advances c as it goes.
+func (c *TorV3Candidate) NewSearcherWithMode(patterns []string, mode MatchMode) *TorV3Searcher {
+	s := &TorV3Searcher{
+		cand:     c,
+		prefixes: patterns,
+		patBytes: make([][]byte, len(patterns)),
+		mode:     mode,
+	}
+	for i, p := range patterns {
+		s.patBytes[i] = []byte(p)
+	}
+	if mode == MatchPrefix {
+		for _, p := range patterns {
+			s.fast = append(s.fast, destination.NewPrefixBits(p[:min(len(p), maxFastPrefix)]))
+		}
+	} else if mode == MatchSuffix {
+		s.sha3Hasher = sha3.New256()
 	}
 	var buf [32]byte
 	binary.LittleEndian.PutUint64(buf[:8], TorV3BatchSize)
@@ -197,17 +220,57 @@ func (c *TorV3Candidate) NewSearcher(prefixes []string) *TorV3Searcher {
 	return s
 }
 
+const b32Lower = "abcdefghijklmnopqrstuvwxyz234567"
+
+// b32Encode35 encodes 35 bytes into 56 lowercase base32 chars with zero allocations.
+func b32Encode35(dst *[56]byte, src *[35]byte) {
+	for i, j := 0, 0; i < 35; i, j = i+5, j+8 {
+		b0, b1, b2, b3, b4 := src[i], src[i+1], src[i+2], src[i+3], src[i+4]
+		dst[j] = b32Lower[b0>>3]
+		dst[j+1] = b32Lower[((b0&0x07)<<2)|(b1>>6)]
+		dst[j+2] = b32Lower[(b1>>1)&0x1f]
+		dst[j+3] = b32Lower[((b1&0x01)<<4)|(b2>>4)]
+		dst[j+4] = b32Lower[((b2&0x0f)<<1)|(b3>>7)]
+		dst[j+5] = b32Lower[(b3>>2)&0x1f]
+		dst[j+6] = b32Lower[((b3&0x03)<<3)|(b4>>5)]
+		dst[j+7] = b32Lower[b4&0x1f]
+	}
+}
+
+// b32Encode30 encodes the first 30 bytes of a public key into 48 lowercase base32
+// chars with zero allocations (no x sign bit or SHA3 checksum needed).
+func b32Encode30(dst *[48]byte, src []byte) {
+	for i, j := 0, 0; i < 30; i, j = i+5, j+8 {
+		b0, b1, b2, b3, b4 := src[i], src[i+1], src[i+2], src[i+3], src[i+4]
+		dst[j] = b32Lower[b0>>3]
+		dst[j+1] = b32Lower[((b0&0x07)<<2)|(b1>>6)]
+		dst[j+2] = b32Lower[(b1>>1)&0x1f]
+		dst[j+3] = b32Lower[((b1&0x01)<<4)|(b2>>4)]
+		dst[j+4] = b32Lower[((b2&0x0f)<<1)|(b3>>7)]
+		dst[j+5] = b32Lower[(b3>>2)&0x1f]
+		dst[j+6] = b32Lower[((b3&0x03)<<3)|(b4>>5)]
+		dst[j+7] = b32Lower[b4&0x1f]
+	}
+}
+
+var onionChecksumPrefix = []byte(".onion checksum")
+var onionVersionByte = []byte{0x03}
+
 // Next checks the next TorV3BatchSize keys and advances the candidate past
-// them. It returns an independent candidate for each key whose address starts
-// with one of the prefixes.
+// them. It returns an independent candidate for each key whose address matches
+// one of the patterns according to the configured MatchMode.
 func (s *TorV3Searcher) Next() []*TorV3Candidate {
 	c := s.cand
 	start := *c
 	startPoint, startScalar := *c.point, *c.scalar
+	needX := s.mode == MatchSuffix
 
 	// Step through the batch, recording each point before moving on
 	X, Y, Z, T := c.point.ExtendedCoordinates()
 	for i := 0; i < TorV3BatchSize; i++ {
+		if needX {
+			s.x[i].Set(X)
+		}
 		s.y[i].Set(Y)
 		s.z[i].Set(Z)
 		if i == 0 {
@@ -220,7 +283,12 @@ func (s *TorV3Searcher) Next() []*TorV3Candidate {
 
 	// Walk back, peeling one 1/Z off the inverted product at a time
 	s.hits = s.hits[:0]
-	var inv, zinv, y field.Element
+	var inv, zinv, x, y field.Element
+	var payload [35]byte
+	var b32Full [56]byte
+	var b32Fast [48]byte
+	var sumBuf [32]byte
+	payload[34] = 0x03
 	inv.Invert(&s.prod[TorV3BatchSize-1])
 	for i := TorV3BatchSize - 1; i >= 0; i-- {
 		if i > 0 {
@@ -229,13 +297,46 @@ func (s *TorV3Searcher) Next() []*TorV3Candidate {
 		} else {
 			zinv.Set(&inv)
 		}
-		// The public key is the affine y with x's sign in the top bit of the
-		// last byte, which no fast prefix reaches
-		pub := y.Multiply(&s.y[i], &zinv).Bytes()
-		for j := range s.fast {
-			if s.fast[j].Match(pub) {
-				s.hits = append(s.hits, i)
-				break
+		switch s.mode {
+		case MatchPrefix:
+			// The public key is the affine y with x's sign in the top bit of the
+			// last byte, which no fast prefix reaches
+			pub := y.Multiply(&s.y[i], &zinv).Bytes()
+			for j := range s.fast {
+				if s.fast[j].Match(pub) {
+					s.hits = append(s.hits, i)
+					break
+				}
+			}
+		case MatchContains:
+			// Zero-alloc fast path: check the first 48 base32 chars directly from y
+			// without computing x's sign bit or SHA3-256 checksum.
+			pub := y.Multiply(&s.y[i], &zinv).Bytes()
+			b32Encode30(&b32Fast, pub)
+			for _, pat := range s.patBytes {
+				if bytes.Contains(b32Fast[:], pat) {
+					s.hits = append(s.hits, i)
+					break
+				}
+			}
+		case MatchSuffix:
+			pub := y.Multiply(&s.y[i], &zinv).Bytes()
+			x.Multiply(&s.x[i], &zinv)
+			pub[31] |= byte(x.IsNegative() << 7)
+			copy(payload[:32], pub)
+			s.sha3Hasher.Reset()
+			s.sha3Hasher.Write(onionChecksumPrefix)
+			s.sha3Hasher.Write(pub[:32])
+			s.sha3Hasher.Write(onionVersionByte)
+			sum := s.sha3Hasher.Sum(sumBuf[:0])
+			payload[32] = sum[0]
+			payload[33] = sum[1]
+			b32Encode35(&b32Full, &payload)
+			for _, pat := range s.patBytes {
+				if bytes.HasSuffix(b32Full[:], pat) {
+					s.hits = append(s.hits, i)
+					break
+				}
 			}
 		}
 	}
@@ -254,14 +355,31 @@ func (s *TorV3Searcher) Next() []*TorV3Candidate {
 		m.scalar = edwards25519.NewScalar().Set(&startScalar)
 		m.AdvanceBy(uint64(s.hits[k]))
 		addr := m.Address()
-		for _, p := range s.prefixes {
-			if strings.HasPrefix(addr, p) {
-				matches = append(matches, &m)
-				break
-			}
+		if matchPatterns(addr, s.prefixes, s.mode) {
+			matches = append(matches, &m)
 		}
 	}
 	return matches
+}
+
+func matchPatterns(addr string, patterns []string, mode MatchMode) bool {
+	for _, p := range patterns {
+		switch mode {
+		case MatchSuffix:
+			if strings.HasSuffix(addr, p) {
+				return true
+			}
+		case MatchContains:
+			if strings.Contains(addr, p) {
+				return true
+			}
+		default:
+			if strings.HasPrefix(addr, p) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // The generator point in the form mixed addition wants: y+x, y-x and 2dxy.
@@ -347,6 +465,11 @@ func (c *TorV3Candidate) SaveKeys(dir string) error {
 // PublicKeyBytes returns the current 32-byte public key.
 func (c *TorV3Candidate) PublicKeyBytes() []byte {
 	return c.point.Bytes()
+}
+
+// Point returns the current Ed25519 curve point.
+func (c *TorV3Candidate) Point() *edwards25519.Point {
+	return c.point
 }
 
 // Clone creates a deep copy of the candidate, preserving the current scalar/point

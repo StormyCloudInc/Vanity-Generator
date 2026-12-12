@@ -172,18 +172,30 @@ func (d *Destination) NewSearcher(prefixes []string) *Searcher {
 // Check sets the destination's counter and reports whether its address now
 // starts with one of the prefixes.
 func (s *Searcher) Check(counter uint64) bool {
-	s.dest.SetCounter(counter)
-	if err := s.restore.UnmarshalBinary(s.state); err != nil {
-		panic("destination: restoring SHA-256 state: " + err.Error())
-	}
-	s.h.Write(s.dest.Raw[CounterOffset:])
-	sum := s.h.Sum(s.sum[:0])
+	sum := s.Hash(counter)
 	for i := range s.prefixes {
 		if s.prefixes[i].Match(sum) {
 			return true
 		}
 	}
 	return false
+}
+
+// Hash sets the destination's counter and returns its SHA-256 hash using the
+// precomputed midstate (only hashing the last two blocks).
+func (s *Searcher) Hash(counter uint64) []byte {
+	s.dest.SetCounter(counter)
+	if err := s.restore.UnmarshalBinary(s.state); err != nil {
+		panic("destination: restoring SHA-256 state: " + err.Error())
+	}
+	s.h.Write(s.dest.Raw[CounterOffset:])
+	return s.h.Sum(s.sum[:0])
+}
+
+// Address sets the destination's counter and returns its 52-char base32 address
+// using the precomputed midstate.
+func (s *Searcher) Address(counter uint64) string {
+	return b32Encoding.EncodeToString(s.Hash(counter))
 }
 
 // PrefixBits is a base32 prefix as a bit pattern over the leading bytes of the

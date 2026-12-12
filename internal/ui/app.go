@@ -26,6 +26,19 @@ import (
 	"github.com/go-i2p/i2p-vanitygen/internal/version"
 )
 
+type modeCounts struct {
+	prefix   int
+	suffix   int
+	contains int
+}
+
+type patternStat struct {
+	pattern string
+	est     string
+	i2p     modeCounts
+	tor     modeCounts
+}
+
 type state struct {
 	mu            sync.Mutex
 	running       bool
@@ -40,6 +53,7 @@ type state struct {
 	estimate      string
 	result        string
 	results       []generator.Result // all found results (endless mode)
+	keywordStats  []patternStat      // per-keyword breakdown (I2P/Tor × prefix/suffix/contains)
 	lastResult    *generator.Result
 	endless       bool // keep searching after first match
 	saved         bool // true after results have been saved
@@ -355,6 +369,7 @@ func Run(w *app.Window) error {
 					}
 				}
 				s.prefixes = parsed
+				s.refreshKeywordStats()
 				s.updateEstimate()
 			}
 
@@ -436,6 +451,19 @@ func (s *state) updateEstimate() {
 	} else {
 		s.estimate = "~" + formatDuration(time.Duration(seconds*float64(time.Second)))
 	}
+	for i := range s.keywordStats {
+		p := s.keywordStats[i].pattern
+		if s.scheme.ValidatePrefix(p) == nil {
+			sec := s.scheme.EstimateAttempts(len(p)) / keysPerSec
+			if sec < 1 {
+				s.keywordStats[i].est = "< 1s"
+			} else {
+				s.keywordStats[i].est = "~" + formatDuration(time.Duration(sec*float64(time.Second)))
+			}
+		} else {
+			s.keywordStats[i].est = "-"
+		}
+	}
 	s.mu.Unlock()
 }
 
@@ -481,10 +509,12 @@ func (s *state) start(w *app.Window) {
 	s.checked = ""
 	s.result = ""
 	s.results = nil
+	s.keywordStats = scanExportStats(s.prefixes)
 	s.lastResult = nil
 	s.saved = false
 	s.matchPrefixes = append([]string(nil), s.prefixes...)
 	s.mu.Unlock()
+	s.updateEstimate()
 
 	// s.gpuDevice is a position in the filtered device list; the generator
 	// needs the backend's raw device index.
@@ -527,6 +557,8 @@ func (s *state) start(w *app.Window) {
 		for result := range resultCh {
 			s.mu.Lock()
 			s.results = append(s.results, result)
+			_, isTor := result.Candidate.(*address.TorV3Candidate)
+			s.recordMatchStatLocked(result.Address, isTor)
 			s.lastResult = &s.results[len(s.results)-1]
 			s.result = result.Address
 			s.saved = false
@@ -550,6 +582,88 @@ func (s *state) start(w *app.Window) {
 			w.Invalidate()
 		}
 	}()
+}
+
+func (s *state) refreshKeywordStats() {
+	stats := scanExportStats(s.prefixes)
+	s.mu.Lock()
+	s.keywordStats = stats
+	s.mu.Unlock()
+}
+
+// scanExportStats inspects exports/<pattern>/{prefix,suffix,contains} next to the
+// executable and returns existing I2P and Tor match counts for each pattern.
+func scanExportStats(patterns []string) []patternStat {
+	if len(patterns) == 0 {
+		return nil
+	}
+	exePath, err := os.Executable()
+	if err != nil {
+		out := make([]patternStat, len(patterns))
+		for i, p := range patterns {
+			out[i] = patternStat{pattern: p}
+		}
+		return out
+	}
+	return scanExportStatsInDir(filepath.Join(filepath.Dir(exePath), "exports"), patterns)
+}
+
+func scanExportStatsInDir(exportsDir string, patterns []string) []patternStat {
+	out := make([]patternStat, len(patterns))
+	modes := []string{"prefix", "suffix", "contains"}
+	for i, p := range patterns {
+		st := patternStat{pattern: p}
+		patDir := filepath.Join(exportsDir, p)
+		for _, m := range modes {
+			entries, err := os.ReadDir(filepath.Join(patDir, m))
+			if err != nil {
+				continue
+			}
+			for _, e := range entries {
+				name := strings.ToLower(e.Name())
+				var mc *modeCounts
+				switch {
+				case strings.HasSuffix(name, ".dat"):
+					mc = &st.i2p
+				case strings.HasSuffix(name, ".onion"):
+					mc = &st.tor
+				default:
+					continue
+				}
+				switch m {
+				case "suffix":
+					mc.suffix++
+				case "contains":
+					mc.contains++
+				default:
+					mc.prefix++
+				}
+			}
+		}
+		out[i] = st
+	}
+	return out
+}
+
+func (s *state) recordMatchStatLocked(addr string, isTor bool) {
+	base := strings.TrimSuffix(strings.TrimSuffix(addr, ".b32.i2p"), ".onion")
+	bestIdx := -1
+	bestLen := 0
+	for i := range s.keywordStats {
+		p := s.keywordStats[i].pattern
+		if len(p) > bestLen && strings.HasPrefix(base, p) {
+			bestLen = len(p)
+			bestIdx = i
+		}
+	}
+	if bestIdx < 0 {
+		return
+	}
+	if isTor {
+		s.keywordStats[bestIdx].tor.prefix++
+	} else {
+		s.keywordStats[bestIdx].i2p.prefix++
+	}
 }
 
 func (s *state) stop() {
@@ -653,6 +767,7 @@ func (s *state) switchNetwork(n address.Network) {
 	}
 	s.result = ""
 	s.results = nil
+	s.keywordStats = scanExportStats(s.prefixes)
 	s.lastResult = nil
 	s.saved = false
 	s.updateEstimate()

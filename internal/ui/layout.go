@@ -73,8 +73,9 @@ type view struct {
 	elapsed  string
 	checked  string
 	estimate string
-	results  []generator.Result
-	prefixes []string // prefixes the results were searched with
+	results      []generator.Result
+	keywordStats []patternStat
+	prefixes     []string // prefixes the results were searched with
 	update   *updater.Release
 }
 
@@ -88,8 +89,9 @@ func (s *state) snapshot() view {
 		elapsed:  s.elapsed,
 		checked:  s.checked,
 		estimate: s.estimate,
-		results:  append([]generator.Result(nil), s.results...),
-		prefixes: s.matchPrefixes,
+		results:      append([]generator.Result(nil), s.results...),
+		keywordStats: append([]patternStat(nil), s.keywordStats...),
+		prefixes:     s.matchPrefixes,
 	}
 	if s.updateAvailable {
 		v.update = s.updateRelease
@@ -159,6 +161,9 @@ func layoutApp(gtx layout.Context, th *material.Theme, s *state, c *controls) la
 		},
 		func(gtx layout.Context) layout.Dimensions {
 			return layoutStatus(gtx, th, v)
+		},
+		func(gtx layout.Context) layout.Dimensions {
+			return layoutKeywordStats(gtx, th, v)
 		},
 		func(gtx layout.Context) layout.Dimensions {
 			return layoutResults(gtx, th, c, v)
@@ -737,6 +742,73 @@ func stat(gtx layout.Context, th *material.Theme, label, value, unitText string)
 			)
 		}),
 	)
+}
+
+func layoutKeywordStats(gtx layout.Context, th *material.Theme, v view) layout.Dimensions {
+	if len(v.keywordStats) == 0 {
+		return layout.Dimensions{}
+	}
+	formatMC := func(mc modeCounts) (string, color.NRGBA) {
+		txt := fmt.Sprintf("%d / %d / %d", mc.prefix, mc.suffix, mc.contains)
+		if mc.prefix+mc.suffix+mc.contains > 0 {
+			return txt, colorAccent
+		}
+		return txt, colorMuted
+	}
+	return panel(gtx, 12, colorCard, colorCardBorder, layout.UniformInset(unit.Dp(14)), func(gtx layout.Context) layout.Dimensions {
+		children := []layout.FlexChild{
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				estHdr := uiLabel(th, 11, "EST.", colorLabel, font.SemiBold)
+				estHdr.Alignment = text.End
+				i2pHdr := uiLabel(th, 11, "I2P (P/S/C)", colorLabel, font.SemiBold)
+				i2pHdr.Alignment = text.End
+				torHdr := uiLabel(th, 11, "TOR (P/S/C)", colorLabel, font.SemiBold)
+				torHdr.Alignment = text.End
+				return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+					layout.Flexed(1, uiLabel(th, 11, "KEYWORD", colorLabel, font.SemiBold).Layout),
+					layout.Flexed(0.85, estHdr.Layout),
+					layout.Flexed(1, i2pHdr.Layout),
+					layout.Flexed(1, torHdr.Layout),
+				)
+			}),
+			layout.Rigid(vspace(8)),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return hairline(gtx, colorCardBorder)
+			}),
+		}
+		for _, st := range v.keywordStats {
+			st := st
+			i2pTxt, i2pClr := formatMC(st.i2p)
+			torTxt, torClr := formatMC(st.tor)
+			estTxt := st.est
+			if estTxt == "" {
+				estTxt = "-"
+			}
+			children = append(children,
+				layout.Rigid(vspace(8)),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					kwLbl := monoLabel(th, 13, st.pattern, colorText, font.SemiBold)
+					kwLbl.MaxLines = 1
+					estLbl := monoLabel(th, 11, estTxt, colorLabel, font.Normal)
+					estLbl.Alignment = text.End
+					estLbl.MaxLines = 1
+					i2pLbl := monoLabel(th, 12, i2pTxt, i2pClr, font.Normal)
+					i2pLbl.Alignment = text.End
+					i2pLbl.MaxLines = 1
+					torLbl := monoLabel(th, 12, torTxt, torClr, font.Normal)
+					torLbl.Alignment = text.End
+					torLbl.MaxLines = 1
+					return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+						layout.Flexed(1, kwLbl.Layout),
+						layout.Flexed(0.85, estLbl.Layout),
+						layout.Flexed(1, i2pLbl.Layout),
+						layout.Flexed(1, torLbl.Layout),
+					)
+				}),
+			)
+		}
+		return layout.Flex{Axis: layout.Vertical}.Layout(gtx, children...)
+	})
 }
 
 func layoutResults(gtx layout.Context, th *material.Theme, c *controls, v view) layout.Dimensions {

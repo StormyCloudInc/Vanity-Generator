@@ -748,11 +748,15 @@ func layoutResults(gtx layout.Context, th *material.Theme, c *controls, v view) 
 		})
 	}
 
+	const maxDisplay = 100
 	count := len(v.results)
 	title, meta := "Match found", ""
 	copyLabel, saveLabel := "Copy address", "Save keys"
 	if count > 1 {
 		title = fmt.Sprintf("%d matches found", count)
+		if count > maxDisplay {
+			meta = fmt.Sprintf("showing latest %d", maxDisplay)
+		}
 		copyLabel, saveLabel = "Copy all", fmt.Sprintf("Save all keys (%d)", count)
 	} else {
 		meta = formatDuration(v.results[0].Duration)
@@ -781,8 +785,9 @@ func layoutResults(gtx layout.Context, th *material.Theme, c *controls, v view) 
 				)
 			}),
 		}
-		// Show all results, most recent first
-		for i := count - 1; i >= 0; i-- {
+		// Show latest results (capped at maxDisplay for smooth UI rendering), most recent first
+		startIdx := max(0, count-maxDisplay)
+		for i := count - 1; i >= startIdx; i-- {
 			addr := v.results[i].Address
 			children = append(children,
 				layout.Rigid(vspace(12)),

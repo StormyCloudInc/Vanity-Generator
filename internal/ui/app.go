@@ -523,7 +523,6 @@ func (s *state) start(w *app.Window) {
 	}()
 
 	go func() {
-		const maxResults = 100
 		for result := range resultCh {
 			s.mu.Lock()
 			s.results = append(s.results, result)
@@ -532,18 +531,12 @@ func (s *state) start(w *app.Window) {
 			s.saved = false
 			count := len(s.results)
 			endless := s.endless
-			hitLimit := endless && count >= maxResults
-			if hitLimit {
-				s.status = fmt.Sprintf("Limit reached — %d matches found", count)
+			s.status = fmt.Sprintf("Found %d match(es) in %s", count, formatDuration(result.Duration))
+			if !endless {
 				s.running = false
-			} else {
-				s.status = fmt.Sprintf("Found %d match(es) in %s", count, formatDuration(result.Duration))
-				if !endless {
-					s.running = false
-				}
 			}
 			s.mu.Unlock()
-			if !endless || hitLimit {
+			if !endless {
 				cancel()
 				s.updateEstimate()
 			}

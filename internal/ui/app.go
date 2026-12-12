@@ -84,7 +84,25 @@ func Run(w *app.Window) error {
 	c := &controls{maxCores: maxCores}
 	c.scrollList.Axis = layout.Vertical
 	c.prefixEditor.SingleLine = true
-	c.coreSlider.Value = 1.0 // Start at max cores
+	initCores := maxCores
+	if cfg.Cores >= 1 && cfg.Cores <= maxCores {
+		initCores = cfg.Cores
+	}
+	if maxCores > 1 {
+		c.coreSlider.Value = float32(initCores-1) / float32(maxCores-1)
+	} else {
+		c.coreSlider.Value = 1.0
+	}
+
+	initGPU := true
+	if cfg.GPUEnabled != nil {
+		initGPU = *cfg.GPUEnabled
+	}
+	initEndless := false
+	if cfg.Endless != nil {
+		initEndless = *cfg.Endless
+	}
+	c.endlessToggle.Value = initEndless
 
 	initNetwork := address.ParseNetwork(cfg.Network)
 	var initScheme address.Scheme
@@ -96,9 +114,11 @@ func Run(w *app.Window) error {
 	}
 
 	s := &state{
-		cores:    maxCores,
+		cores:    initCores,
 		network:  initNetwork,
 		scheme:   initScheme,
+		useGPU:   initGPU,
+		endless:  initEndless,
 		status:   "Idle",
 		estimate: "Awaiting input...",
 		speeds:   map[string]float64{},
@@ -113,9 +133,9 @@ func Run(w *app.Window) error {
 			s.mu.Lock()
 			s.gpuAvailable = true
 			s.gpuDevices = devices
-			s.useGPU = true
+			useGPU := s.useGPU
 			s.mu.Unlock()
-			c.gpuToggle.Value = true
+			c.gpuToggle.Value = useGPU
 			w.Invalidate()
 		}
 	}()
@@ -164,6 +184,12 @@ func Run(w *app.Window) error {
 			}
 			s.mu.Lock()
 			cfg.Speeds = s.speeds
+			cfg.Network = s.network.String()
+			cfg.Cores = s.cores
+			gpuOn := s.useGPU
+			endless := s.endless
+			cfg.GPUEnabled = &gpuOn
+			cfg.Endless = &endless
 			config.Save(cfg)
 			s.mu.Unlock()
 			return e.Err

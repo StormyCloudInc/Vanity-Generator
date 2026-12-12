@@ -126,6 +126,19 @@ func Run(w *app.Window) error {
 	for k, v := range cfg.Speeds {
 		s.speeds[k] = v
 	}
+	if cfg.Prefix != "" {
+		c.prefixEditor.SetText(cfg.Prefix)
+		s.prefix = strings.ToLower(cfg.Prefix)
+		var parsed []string
+		for _, p := range strings.Split(s.prefix, ",") {
+			p = strings.TrimSpace(p)
+			if p != "" {
+				parsed = append(parsed, p)
+			}
+		}
+		s.prefixes = parsed
+		s.updateEstimate()
+	}
 
 	// Detect GPU devices in background to avoid blocking UI startup
 	go func() {
@@ -185,6 +198,7 @@ func Run(w *app.Window) error {
 			s.mu.Lock()
 			cfg.Speeds = s.speeds
 			cfg.Network = s.network.String()
+			cfg.Prefix = s.prefix
 			cfg.Cores = s.cores
 			gpuOn := s.useGPU
 			endless := s.endless

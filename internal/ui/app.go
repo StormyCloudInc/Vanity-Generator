@@ -542,13 +542,34 @@ func (s *state) start(w *app.Window) {
 	go func() {
 		defer close(doneCh)
 		const maxResults = 100
+		cachedExportsDir, cachedExportsErr := exportDir()
+		madeDirs := map[string]bool{}
+		var lastInv time.Time
 		for result := range resultCh {
 			pat := matchedPattern(result.Address, patterns)
 			var saveErr error
-			if dir, err := exportDir(); err != nil {
-				saveErr = err
-			} else if err := saveResult(dir, network, result, pat); err != nil {
-				saveErr = err
+			if cachedExportsErr != nil {
+				saveErr = cachedExportsErr
+			} else {
+				targetDir := cachedExportsDir
+				if pat != "" {
+					targetDir = filepath.Join(cachedExportsDir, pat)
+					if !madeDirs[targetDir] {
+						if err := os.MkdirAll(targetDir, 0700); err != nil {
+							saveErr = err
+						} else {
+							madeDirs[targetDir] = true
+						}
+					}
+				}
+				if saveErr == nil {
+					addr := result.Candidate.FullAddress()
+					if network == address.NetworkTorV3 {
+						saveErr = result.Candidate.SaveKeys(filepath.Join(targetDir, addr))
+					} else {
+						saveErr = result.Candidate.SaveKeys(filepath.Join(targetDir, addr+".dat"))
+					}
+				}
 			}
 
 			s.mu.Lock()
@@ -591,8 +612,13 @@ func (s *state) start(w *app.Window) {
 			if !endless || hitLimit {
 				cancel()
 				s.updateEstimate()
+				w.Invalidate()
+				continue
 			}
-			w.Invalidate()
+			if time.Since(lastInv) >= 50*time.Millisecond {
+				lastInv = time.Now()
+				w.Invalidate()
+			}
 		}
 	}()
 }

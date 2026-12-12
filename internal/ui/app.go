@@ -42,8 +42,9 @@ type state struct {
 	results       []generator.Result // all found results (endless mode)
 	lastResult    *generator.Result
 	endless       bool // keep searching after first match
-	saved         bool // true after results have been saved
+	saved         bool // true when all current results have been saved
 	cancel        context.CancelFunc
+	resultDone    chan struct{} // closed when the active result consumer exits
 	gen           *generator.Generator
 
 	// Unsaved results warning
@@ -154,6 +155,7 @@ func Run(w *app.Window) error {
 		switch e := w.Event().(type) {
 		case app.DestroyEvent:
 			s.stop()
+			s.waitResults()
 			// Auto-save unsaved results on close
 			if s.hasUnsavedResults() {
 				s.save()
@@ -493,7 +495,7 @@ func (s *state) start(w *app.Window) {
 	s.result = ""
 	s.results = nil
 	s.lastResult = nil
-	s.saved = false
+	s.saved = true // no unsaved results yet
 	s.matchPrefixes = append([]string(nil), s.prefixes...)
 	s.mu.Unlock()
 
@@ -508,9 +510,11 @@ func (s *state) start(w *app.Window) {
 	network := s.network
 	ctx, cancel := context.WithCancel(context.Background())
 
+	doneCh := make(chan struct{})
 	s.mu.Lock()
 	s.gen = gen
 	s.cancel = cancel
+	s.resultDone = doneCh
 	s.mu.Unlock()
 
 	resultCh, statsCh := gen.Start(ctx)
@@ -535,8 +539,8 @@ func (s *state) start(w *app.Window) {
 	}()
 
 	go func() {
+		defer close(doneCh)
 		const maxResults = 100
-		var lastSaveErr error
 		for result := range resultCh {
 			var saveErr error
 			if dir, err := exportDir(); err != nil {
@@ -544,31 +548,34 @@ func (s *state) start(w *app.Window) {
 			} else if err := saveResult(dir, network, result); err != nil {
 				saveErr = err
 			}
-			if saveErr != nil {
-				lastSaveErr = saveErr
-			}
-			allSaved := lastSaveErr == nil
 
 			s.mu.Lock()
 			s.results = append(s.results, result)
 			s.lastResult = &s.results[len(s.results)-1]
 			s.result = result.Address
-			s.saved = allSaved
+			if saveErr != nil {
+				s.saved = false
+			}
+			allSaved := s.saved
 			count := len(s.results)
 			endless := s.endless
 			hitLimit := endless && count >= maxResults
 			if hitLimit {
 				if allSaved {
 					s.status = fmt.Sprintf("Limit reached — %d matches saved to exports", count)
+				} else if saveErr != nil {
+					s.status = fmt.Sprintf("Limit reached — %d matches found (save error: %s)", count, saveErr)
 				} else {
-					s.status = fmt.Sprintf("Limit reached — %d matches found (save error: %s)", count, lastSaveErr)
+					s.status = fmt.Sprintf("Limit reached — %d matches found (some earlier saves failed)", count)
 				}
 				s.running = false
 			} else {
 				if saveErr != nil {
 					s.status = fmt.Sprintf("Found %d match(es) — save error: %s", count, saveErr)
-				} else {
+				} else if allSaved {
 					s.status = fmt.Sprintf("Found %d match(es) in %s — saved to exports", count, formatDuration(result.Duration))
+				} else {
+					s.status = fmt.Sprintf("Found %d match(es) in %s (some earlier saves failed)", count, formatDuration(result.Duration))
 				}
 				if !endless {
 					s.running = false
@@ -582,6 +589,15 @@ func (s *state) start(w *app.Window) {
 			w.Invalidate()
 		}
 	}()
+}
+
+func (s *state) waitResults() {
+	s.mu.Lock()
+	ch := s.resultDone
+	s.mu.Unlock()
+	if ch != nil {
+		<-ch
+	}
 }
 
 func (s *state) stop() {
@@ -640,6 +656,7 @@ func (s *state) save() {
 	exportsDir, err := exportDir()
 	if err != nil {
 		s.mu.Lock()
+		s.saved = false
 		s.status = "Save error: " + err.Error()
 		s.mu.Unlock()
 		return
@@ -657,8 +674,10 @@ func (s *state) save() {
 
 	s.mu.Lock()
 	if lastErr != "" && saved == 0 {
+		s.saved = false
 		s.status = "Save error: " + lastErr
 	} else if lastErr != "" {
+		s.saved = false
 		s.status = fmt.Sprintf("%d of %d keys saved to %s (some failed)", saved, len(results), exportsDir)
 	} else if saved == 1 {
 		s.status = "Keys saved to " + exportsDir

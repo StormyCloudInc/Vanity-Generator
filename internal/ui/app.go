@@ -455,7 +455,10 @@ func (s *state) updateEstimate() {
 // speedKey identifies a search setup for remembering its measured speed.
 func (s *state) speedKey() string {
 	gpuOn := s.useGPU && s.gpuAvailable && s.scheme.SupportsGPU()
-	return fmt.Sprintf("%s/%d/%t", s.scheme.Network(), s.cores, gpuOn)
+	if gpuOn {
+		return fmt.Sprintf("%s/%d/true/%d", s.scheme.Network(), s.cores, s.gpuDevice)
+	}
+	return fmt.Sprintf("%s/%d/false", s.scheme.Network(), s.cores)
 }
 
 // defaultSpeed guesses keys/sec for a setup that has not been measured yet.

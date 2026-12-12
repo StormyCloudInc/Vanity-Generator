@@ -69,7 +69,7 @@ static NSString* const shaderSource = @"\n"
 "    RND(e,f,g,h,a,b,c,d, K[(base)+4] + EXP((base)+4)); \\\n"
 "    RND(d,e,f,g,h,a,b,c, K[(base)+5] + EXP((base)+5)); \\\n"
 "    RND(c,d,e,f,g,h,a,b, K[(base)+6] + EXP((base)+6)); \\\n"
-"    RND(b,c,d,e,f,g,h,a, K[(base)+7] + EXP((base)+7])\n"
+"    RND(b,c,d,e,f,g,h,a, K[(base)+7] + EXP((base)+7))\n"
 "\n"
 "#define R8_B2(base) \\\n"
 "    RND(a,b,c,d,e,f,g,h, block2_kw[(base)+0]); \\\n"
@@ -252,7 +252,7 @@ void* metalNewWorker(int deviceIndex, const unsigned char* destTemplate,
         id<MTLCommandQueue> queue = [device newCommandQueue];
         if (queue == nil) return NULL;
 
-        // Create buffers
+        // Create buffers (newBufferWithBytes returns +1 owned in non-ARC)
         id<MTLBuffer> destBuf = [device newBufferWithBytes:destTemplate
                                                     length:160
                                                    options:MTLResourceStorageModeShared];
@@ -287,6 +287,18 @@ void* metalNewWorker(int deviceIndex, const unsigned char* destTemplate,
                                                             length:sizeof(uint64_t)
                                                            options:MTLResourceStorageModeShared];
 
+        if (!destBuf || !block2Buf || !paramsBuf || !wantBuf || !maskBuf || !wordsBuf || !matchFoundBuf || !matchCounterBuf) {
+            if (matchCounterBuf) CFRelease((__bridge CFTypeRef)matchCounterBuf);
+            if (matchFoundBuf) CFRelease((__bridge CFTypeRef)matchFoundBuf);
+            if (wordsBuf) CFRelease((__bridge CFTypeRef)wordsBuf);
+            if (maskBuf) CFRelease((__bridge CFTypeRef)maskBuf);
+            if (wantBuf) CFRelease((__bridge CFTypeRef)wantBuf);
+            if (paramsBuf) CFRelease((__bridge CFTypeRef)paramsBuf);
+            if (block2Buf) CFRelease((__bridge CFTypeRef)block2Buf);
+            if (destBuf) CFRelease((__bridge CFTypeRef)destBuf);
+            return NULL;
+        }
+
         // Allocate worker struct
         MetalWorker* worker = (MetalWorker*)calloc(1, sizeof(MetalWorker));
         worker->device = device;
@@ -302,18 +314,10 @@ void* metalNewWorker(int deviceIndex, const unsigned char* destTemplate,
         worker->matchCounterBuf = matchCounterBuf;
         worker->maxThreadsPerGroup = [pipeline maxTotalThreadsPerThreadgroup];
 
-        // Retain Objective-C objects
+        // Retain device (not +1 owned); queue, pipeline, and buffers are already +1 owned
         CFRetain((__bridge CFTypeRef)device);
         CFRetain((__bridge CFTypeRef)queue);
         CFRetain((__bridge CFTypeRef)pipeline);
-        CFRetain((__bridge CFTypeRef)destBuf);
-        CFRetain((__bridge CFTypeRef)block2Buf);
-        CFRetain((__bridge CFTypeRef)paramsBuf);
-        CFRetain((__bridge CFTypeRef)wantBuf);
-        CFRetain((__bridge CFTypeRef)maskBuf);
-        CFRetain((__bridge CFTypeRef)wordsBuf);
-        CFRetain((__bridge CFTypeRef)matchFoundBuf);
-        CFRetain((__bridge CFTypeRef)matchCounterBuf);
 
         return worker;
     }

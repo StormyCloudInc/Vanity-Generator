@@ -369,37 +369,40 @@ void* oclNewWorker(int deviceIndex, const unsigned char* destTemplate,
         return NULL;
     }
 
-    cl_mem destBuf = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
-                                    160, (void*)destTemplate, &err);
-    cl_mem block2Buf = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
-                                      64 * sizeof(cl_uint), (void*)block2KW, &err);
-    cl_mem wantBuf = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
-                                    (size_t)numPrefixes * 8 * sizeof(cl_uint), (void*)wantWords, &err);
-    cl_mem maskBuf = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
-                                    (size_t)numPrefixes * 8 * sizeof(cl_uint), (void*)maskWords, &err);
-    cl_mem wordsBuf = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
-                                     (size_t)numPrefixes * sizeof(cl_uint), (void*)prefixWords, &err);
-
+    cl_mem destBuf = NULL, block2Buf = NULL, wantBuf = NULL, maskBuf = NULL, wordsBuf = NULL;
+    cl_mem matchFoundBuf = NULL, matchCounterBuf = NULL;
     int zero = 0;
-    cl_mem matchFoundBuf = clCreateBuffer(ctx, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR,
-                                          sizeof(int), &zero, &err);
     cl_ulong zeroCounter = 0;
-    cl_mem matchCounterBuf = clCreateBuffer(ctx, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR,
-                                            sizeof(cl_ulong), &zeroCounter, &err);
+    cl_uint np = (cl_uint)numPrefixes;
+
+    destBuf = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, 160, (void*)destTemplate, &err);
+    if (err != CL_SUCCESS || !destBuf) goto fail;
+    block2Buf = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, 64 * sizeof(cl_uint), (void*)block2KW, &err);
+    if (err != CL_SUCCESS || !block2Buf) goto fail;
+    wantBuf = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, (size_t)numPrefixes * 8 * sizeof(cl_uint), (void*)wantWords, &err);
+    if (err != CL_SUCCESS || !wantBuf) goto fail;
+    maskBuf = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, (size_t)numPrefixes * 8 * sizeof(cl_uint), (void*)maskWords, &err);
+    if (err != CL_SUCCESS || !maskBuf) goto fail;
+    wordsBuf = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, (size_t)numPrefixes * sizeof(cl_uint), (void*)prefixWords, &err);
+    if (err != CL_SUCCESS || !wordsBuf) goto fail;
+    matchFoundBuf = clCreateBuffer(ctx, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR, sizeof(int), &zero, &err);
+    if (err != CL_SUCCESS || !matchFoundBuf) goto fail;
+    matchCounterBuf = clCreateBuffer(ctx, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR, sizeof(cl_ulong), &zeroCounter, &err);
+    if (err != CL_SUCCESS || !matchCounterBuf) goto fail;
 
     // Set static kernel args
-    clSetKernelArg(kern, 0, sizeof(cl_mem), &destBuf);
-    clSetKernelArg(kern, 1, sizeof(cl_mem), &block2Buf);
+    if (clSetKernelArg(kern, 0, sizeof(cl_mem), &destBuf) != CL_SUCCESS) goto fail;
+    if (clSetKernelArg(kern, 1, sizeof(cl_mem), &block2Buf) != CL_SUCCESS) goto fail;
     // arg 2 (counter_base) set per batch
-    cl_uint np = (cl_uint)numPrefixes;
-    clSetKernelArg(kern, 3, sizeof(cl_uint), &np);
-    clSetKernelArg(kern, 4, sizeof(cl_mem), &wantBuf);
-    clSetKernelArg(kern, 5, sizeof(cl_mem), &maskBuf);
-    clSetKernelArg(kern, 6, sizeof(cl_mem), &wordsBuf);
-    clSetKernelArg(kern, 7, sizeof(cl_mem), &matchFoundBuf);
-    clSetKernelArg(kern, 8, sizeof(cl_mem), &matchCounterBuf);
+    if (clSetKernelArg(kern, 3, sizeof(cl_uint), &np) != CL_SUCCESS) goto fail;
+    if (clSetKernelArg(kern, 4, sizeof(cl_mem), &wantBuf) != CL_SUCCESS) goto fail;
+    if (clSetKernelArg(kern, 5, sizeof(cl_mem), &maskBuf) != CL_SUCCESS) goto fail;
+    if (clSetKernelArg(kern, 6, sizeof(cl_mem), &wordsBuf) != CL_SUCCESS) goto fail;
+    if (clSetKernelArg(kern, 7, sizeof(cl_mem), &matchFoundBuf) != CL_SUCCESS) goto fail;
+    if (clSetKernelArg(kern, 8, sizeof(cl_mem), &matchCounterBuf) != CL_SUCCESS) goto fail;
 
     OpenCLWorker* w = (OpenCLWorker*)calloc(1, sizeof(OpenCLWorker));
+    if (!w) goto fail;
     w->context = ctx;
     w->queue = queue;
     w->kernel = kern;
@@ -412,6 +415,20 @@ void* oclNewWorker(int deviceIndex, const unsigned char* destTemplate,
     w->matchFoundBuf = matchFoundBuf;
     w->matchCounterBuf = matchCounterBuf;
     return w;
+
+fail:
+    if (matchCounterBuf) clReleaseMemObject(matchCounterBuf);
+    if (matchFoundBuf) clReleaseMemObject(matchFoundBuf);
+    if (wordsBuf) clReleaseMemObject(wordsBuf);
+    if (maskBuf) clReleaseMemObject(maskBuf);
+    if (wantBuf) clReleaseMemObject(wantBuf);
+    if (block2Buf) clReleaseMemObject(block2Buf);
+    if (destBuf) clReleaseMemObject(destBuf);
+    clReleaseKernel(kern);
+    clReleaseProgram(prog);
+    clReleaseCommandQueue(queue);
+    clReleaseContext(ctx);
+    return NULL;
 }
 
 uint64_t oclRunBatch(void* handle, uint64_t counterStart, uint64_t batchSize,

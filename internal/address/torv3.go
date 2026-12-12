@@ -175,21 +175,30 @@ const maxFastPrefix = 49
 type TorV3Searcher struct {
 	cand     *TorV3Candidate
 	prefixes []string
+	mode     MatchMode
 	fast     []destination.PrefixBits // prefixes cut to maxFastPrefix characters
 
 	batchScalar *edwards25519.Scalar // scalar = TorV3BatchSize
 
-	// Per-batch scratch: each point's Y and Z, and the running product of the Zs
-	y, z, prod [TorV3BatchSize]field.Element
-	hits       []int
+	// Per-batch scratch: each point's X, Y and Z, and the running product of the Zs
+	x, y, z, prod [TorV3BatchSize]field.Element
+	hits          []int
 }
 
-// NewSearcher prepares a search from c's current key for any of the given
+// NewSearcher prepares a prefix search from c's current key for any of the given
 // lowercase prefixes. The searcher advances c as it goes.
 func (c *TorV3Candidate) NewSearcher(prefixes []string) *TorV3Searcher {
-	s := &TorV3Searcher{cand: c, prefixes: prefixes}
-	for _, p := range prefixes {
-		s.fast = append(s.fast, destination.NewPrefixBits(p[:min(len(p), maxFastPrefix)]))
+	return c.NewSearcherWithMode(prefixes, MatchPrefix)
+}
+
+// NewSearcherWithMode prepares a search from c's current key using the given
+// MatchMode (prefix, suffix, or contains). The searcher advances c as it goes.
+func (c *TorV3Candidate) NewSearcherWithMode(patterns []string, mode MatchMode) *TorV3Searcher {
+	s := &TorV3Searcher{cand: c, prefixes: patterns, mode: mode}
+	if mode == MatchPrefix {
+		for _, p := range patterns {
+			s.fast = append(s.fast, destination.NewPrefixBits(p[:min(len(p), maxFastPrefix)]))
+		}
 	}
 	var buf [32]byte
 	binary.LittleEndian.PutUint64(buf[:8], TorV3BatchSize)
@@ -198,16 +207,20 @@ func (c *TorV3Candidate) NewSearcher(prefixes []string) *TorV3Searcher {
 }
 
 // Next checks the next TorV3BatchSize keys and advances the candidate past
-// them. It returns an independent candidate for each key whose address starts
-// with one of the prefixes.
+// them. It returns an independent candidate for each key whose address matches
+// one of the patterns according to the configured MatchMode.
 func (s *TorV3Searcher) Next() []*TorV3Candidate {
 	c := s.cand
 	start := *c
 	startPoint, startScalar := *c.point, *c.scalar
+	needX := s.mode != MatchPrefix
 
 	// Step through the batch, recording each point before moving on
 	X, Y, Z, T := c.point.ExtendedCoordinates()
 	for i := 0; i < TorV3BatchSize; i++ {
+		if needX {
+			s.x[i].Set(X)
+		}
 		s.y[i].Set(Y)
 		s.z[i].Set(Z)
 		if i == 0 {
@@ -220,7 +233,9 @@ func (s *TorV3Searcher) Next() []*TorV3Candidate {
 
 	// Walk back, peeling one 1/Z off the inverted product at a time
 	s.hits = s.hits[:0]
-	var inv, zinv, y field.Element
+	var inv, zinv, x, y field.Element
+	var payload [35]byte
+	payload[34] = 0x03
 	inv.Invert(&s.prod[TorV3BatchSize-1])
 	for i := TorV3BatchSize - 1; i >= 0; i-- {
 		if i > 0 {
@@ -229,13 +244,27 @@ func (s *TorV3Searcher) Next() []*TorV3Candidate {
 		} else {
 			zinv.Set(&inv)
 		}
-		// The public key is the affine y with x's sign in the top bit of the
-		// last byte, which no fast prefix reaches
-		pub := y.Multiply(&s.y[i], &zinv).Bytes()
-		for j := range s.fast {
-			if s.fast[j].Match(pub) {
+		if s.mode == MatchPrefix {
+			// The public key is the affine y with x's sign in the top bit of the
+			// last byte, which no fast prefix reaches
+			pub := y.Multiply(&s.y[i], &zinv).Bytes()
+			for j := range s.fast {
+				if s.fast[j].Match(pub) {
+					s.hits = append(s.hits, i)
+					break
+				}
+			}
+		} else {
+			pub := y.Multiply(&s.y[i], &zinv).Bytes()
+			x.Multiply(&s.x[i], &zinv)
+			pub[31] |= byte(x.IsNegative() << 7)
+			copy(payload[:32], pub)
+			checksum := torV3Checksum(pub)
+			payload[32] = checksum[0]
+			payload[33] = checksum[1]
+			addr := strings.ToLower(onionEncoding.EncodeToString(payload[:]))
+			if matchPatterns(addr, s.prefixes, s.mode) {
 				s.hits = append(s.hits, i)
-				break
 			}
 		}
 	}
@@ -254,14 +283,31 @@ func (s *TorV3Searcher) Next() []*TorV3Candidate {
 		m.scalar = edwards25519.NewScalar().Set(&startScalar)
 		m.AdvanceBy(uint64(s.hits[k]))
 		addr := m.Address()
-		for _, p := range s.prefixes {
-			if strings.HasPrefix(addr, p) {
-				matches = append(matches, &m)
-				break
-			}
+		if matchPatterns(addr, s.prefixes, s.mode) {
+			matches = append(matches, &m)
 		}
 	}
 	return matches
+}
+
+func matchPatterns(addr string, patterns []string, mode MatchMode) bool {
+	for _, p := range patterns {
+		switch mode {
+		case MatchSuffix:
+			if strings.HasSuffix(addr, p) {
+				return true
+			}
+		case MatchContains:
+			if strings.Contains(addr, p) {
+				return true
+			}
+		default:
+			if strings.HasPrefix(addr, p) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // The generator point in the form mixed addition wants: y+x, y-x and 2dxy.

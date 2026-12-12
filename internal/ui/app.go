@@ -57,6 +57,7 @@ type state struct {
 	lastResult    *generator.Result
 	endless       bool // keep searching after first match
 	saved         bool // true after results have been saved
+	statsScanID   uint64
 	cancel        context.CancelFunc
 	gen           *generator.Generator
 
@@ -369,8 +370,9 @@ func Run(w *app.Window) error {
 					}
 				}
 				s.prefixes = parsed
-				s.refreshKeywordStats()
+				s.initKeywordStatsPlaceholder()
 				s.updateEstimate()
+				s.refreshKeywordStatsAsync(w)
 			}
 
 			// Handle menu
@@ -509,7 +511,6 @@ func (s *state) start(w *app.Window) {
 	s.checked = ""
 	s.result = ""
 	s.results = nil
-	s.keywordStats = scanExportStats(s.prefixes)
 	s.lastResult = nil
 	s.saved = false
 	s.matchPrefixes = append([]string(nil), s.prefixes...)
@@ -584,11 +585,51 @@ func (s *state) start(w *app.Window) {
 	}()
 }
 
-func (s *state) refreshKeywordStats() {
-	stats := scanExportStats(s.prefixes)
+func (s *state) initKeywordStatsPlaceholder() {
 	s.mu.Lock()
-	s.keywordStats = stats
+	existing := make(map[string]patternStat, len(s.keywordStats))
+	for _, st := range s.keywordStats {
+		existing[st.pattern] = st
+	}
+	next := make([]patternStat, len(s.prefixes))
+	for i, p := range s.prefixes {
+		if prev, ok := existing[p]; ok {
+			next[i] = prev
+		} else {
+			next[i] = patternStat{pattern: p}
+		}
+	}
+	s.keywordStats = next
 	s.mu.Unlock()
+}
+
+func (s *state) refreshKeywordStatsAsync(w *app.Window) {
+	patterns := append([]string(nil), s.prefixes...)
+	s.mu.Lock()
+	s.statsScanID++
+	scanID := s.statsScanID
+	s.mu.Unlock()
+
+	go func() {
+		stats := scanExportStats(patterns)
+		s.mu.Lock()
+		if s.statsScanID != scanID {
+			s.mu.Unlock()
+			return
+		}
+		estMap := make(map[string]string, len(s.keywordStats))
+		for _, prev := range s.keywordStats {
+			estMap[prev.pattern] = prev.est
+		}
+		for i := range stats {
+			stats[i].est = estMap[stats[i].pattern]
+		}
+		s.keywordStats = stats
+		s.mu.Unlock()
+		if w != nil {
+			w.Invalidate()
+		}
+	}()
 }
 
 // scanExportStats inspects exports/<pattern>/{prefix,suffix,contains} next to the
@@ -767,7 +808,6 @@ func (s *state) switchNetwork(n address.Network) {
 	}
 	s.result = ""
 	s.results = nil
-	s.keywordStats = scanExportStats(s.prefixes)
 	s.lastResult = nil
 	s.saved = false
 	s.updateEstimate()

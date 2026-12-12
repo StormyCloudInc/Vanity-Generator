@@ -33,16 +33,19 @@ type state struct {
 	prefixes      []string // parsed individual prefixes
 	matchPrefixes []string // prefixes the current results were searched with
 	cores         int
-	status        string
-	speed         string
-	elapsed       string
-	checked       string
-	estimate      string
-	result        string
-	results       []generator.Result // all found results (endless mode)
-	lastResult    *generator.Result
-	endless       bool // keep searching after first match
-	saved         bool // true after results have been saved
+	status         string
+	speed          string
+	gpuSpeed       string
+	elapsed        string
+	checked        string
+	gpuChecked     string
+	estimate       string
+	result         string
+	results        []generator.Result // all found results (endless mode)
+	lastResult     *generator.Result
+	endless        bool // keep searching after first match
+	dualGPUWithTor bool // while searching Tor on CPU, also search I2P on GPU
+	saved          bool // true after results have been saved
 	cancel        context.CancelFunc
 	gen           *generator.Generator
 
@@ -95,13 +98,20 @@ func Run(w *app.Window) error {
 		initScheme = address.I2PScheme{}
 	}
 
+	initDualGPU := false
+	if cfg.DualGPUWithTor != nil {
+		initDualGPU = *cfg.DualGPUWithTor
+	}
+	c.dualGPUToggle.Value = initDualGPU
+
 	s := &state{
-		cores:    maxCores,
-		network:  initNetwork,
-		scheme:   initScheme,
-		status:   "Idle",
-		estimate: "Awaiting input...",
-		speeds:   map[string]float64{},
+		cores:          maxCores,
+		network:        initNetwork,
+		scheme:         initScheme,
+		dualGPUWithTor: initDualGPU,
+		status:         "Idle",
+		estimate:       "Awaiting input...",
+		speeds:         map[string]float64{},
 	}
 	for k, v := range cfg.Speeds {
 		s.speeds[k] = v
@@ -164,6 +174,8 @@ func Run(w *app.Window) error {
 			}
 			s.mu.Lock()
 			cfg.Speeds = s.speeds
+			dualGPU := s.dualGPUWithTor
+			cfg.DualGPUWithTor = &dualGPU
 			config.Save(cfg)
 			s.mu.Unlock()
 			return e.Err
@@ -343,6 +355,11 @@ func Run(w *app.Window) error {
 				s.endless = c.endlessToggle.Value
 			}
 
+			// Sync dual GPU I2P-while-Tor toggle
+			if !s.running && c.dualGPUToggle.Value != s.dualGPUWithTor {
+				s.dualGPUWithTor = c.dualGPUToggle.Value
+			}
+
 			newPrefix := strings.ToLower(c.prefixEditor.Text())
 			if newPrefix != s.prefix {
 				s.prefix = newPrefix
@@ -477,8 +494,10 @@ func (s *state) start(w *app.Window) {
 	s.running = true
 	s.status = "Searching..."
 	s.speed = ""
+	s.gpuSpeed = ""
 	s.elapsed = ""
 	s.checked = ""
+	s.gpuChecked = ""
 	s.result = ""
 	s.results = nil
 	s.lastResult = nil
@@ -494,6 +513,7 @@ func (s *state) start(w *app.Window) {
 	}
 	gen := generator.New(s.scheme, s.prefixes, s.cores, s.useGPU, gpuDeviceIndex)
 	speedKey := s.speedKey()
+	dualGPU := s.network == address.NetworkTorV3 && s.dualGPUWithTor && s.gpuAvailable && len(s.gpuDevices) > 0
 	ctx, cancel := context.WithCancel(context.Background())
 
 	s.mu.Lock()
@@ -503,12 +523,78 @@ func (s *state) start(w *app.Window) {
 
 	resultCh, statsCh := gen.Start(ctx)
 
+	// Optional parallel I2P GPU search while searching Tor v3 on CPU (0 CPU cores used)
+	var i2pGPUKps float64
+	var i2pGPUChecked uint64
+	var i2pGPUMu sync.Mutex
+	if dualGPU {
+		i2pScheme := address.I2PScheme{}
+		var i2pPatterns []string
+		for _, p := range s.prefixes {
+			if i2pScheme.ValidatePrefix(p) == nil {
+				i2pPatterns = append(i2pPatterns, p)
+			}
+		}
+		if len(i2pPatterns) > 0 {
+			i2pCtx, i2pCancel := context.WithCancel(ctx)
+			i2pGen := generator.New(i2pScheme, i2pPatterns, 0, true, gpuDeviceIndex)
+			i2pResCh, i2pStatsCh := i2pGen.Start(i2pCtx)
+
+			go func() {
+				for st := range i2pStatsCh {
+					i2pGPUMu.Lock()
+					i2pGPUKps = st.KeysPerSec
+					i2pGPUChecked = st.Checked
+					i2pGPUMu.Unlock()
+				}
+				i2pGPUMu.Lock()
+				i2pGPUKps = 0
+				i2pGPUMu.Unlock()
+			}()
+
+			go func() {
+				defer i2pCancel()
+				const maxResults = 100
+				for res := range i2pResCh {
+					s.mu.Lock()
+					s.results = append(s.results, res)
+					s.lastResult = &s.results[len(s.results)-1]
+					s.result = res.Address
+					s.saved = false
+					s.status = fmt.Sprintf("I2P GPU match found — still searching Tor (%d total)", len(s.results))
+					endless := s.endless
+					hitLimit := len(s.results) >= maxResults
+					s.mu.Unlock()
+					w.Invalidate()
+					if !endless || hitLimit {
+						return
+					}
+				}
+			}()
+		}
+	}
+
 	go func() {
 		for stats := range statsCh {
+			i2pGPUMu.Lock()
+			gpuKps := i2pGPUKps
+			gpuChk := i2pGPUChecked
+			i2pGPUMu.Unlock()
+
 			s.mu.Lock()
 			s.speed = formatNumber(stats.KeysPerSec)
+			if gpuKps > 0 {
+				s.gpuSpeed = formatNumber(gpuKps)
+			} else {
+				s.gpuSpeed = ""
+			}
 			s.elapsed = formatDuration(stats.Elapsed)
 			s.checked = formatUint(stats.Checked)
+			if gpuChk > 0 {
+				s.gpuChecked = formatUint(gpuChk)
+			} else {
+				s.gpuChecked = ""
+			}
 			// Once the average has settled, remember it for the estimate
 			settled := stats.Elapsed >= 2*time.Second && stats.KeysPerSec > 0
 			if settled {
@@ -572,7 +658,6 @@ func (s *state) save() {
 	s.mu.Lock()
 	results := make([]generator.Result, len(s.results))
 	copy(results, s.results)
-	network := s.network
 	s.mu.Unlock()
 	if len(results) == 0 {
 		return
@@ -593,14 +678,13 @@ func (s *state) save() {
 	for _, r := range results {
 		addr := r.Candidate.FullAddress()
 
-		switch network {
-		case address.NetworkTorV3:
+		if _, isTor := r.Candidate.(*address.TorV3Candidate); isTor {
 			savePath := filepath.Join(exeDir, addr)
 			if err := r.Candidate.SaveKeys(savePath); err != nil {
 				lastErr = err.Error()
 				continue
 			}
-		default:
+		} else {
 			savePath := filepath.Join(exeDir, addr+".dat")
 			if err := r.Candidate.SaveKeys(savePath); err != nil {
 				lastErr = err.Error()

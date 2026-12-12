@@ -16,6 +16,7 @@ const (
 type Config struct {
 	SkippedVersion string `json:"skipped_version,omitempty"`
 	GPUEnabled     *bool  `json:"gpu_enabled,omitempty"`
+	DualGPUWithTor *bool  `json:"dual_gpu_with_tor,omitempty"`
 	Network        string `json:"network,omitempty"`
 	WindowWidth    int    `json:"window_width,omitempty"`  // in dp
 	WindowHeight   int    `json:"window_height,omitempty"` // in dp

@@ -41,6 +41,7 @@ type controls struct {
 	copyBtn       widget.Clickable
 	coreSlider    widget.Float
 	gpuToggle     widget.Bool
+	dualGPUToggle widget.Bool
 	endlessToggle widget.Bool
 	netI2PBtn     widget.Clickable
 	netTorBtn     widget.Clickable
@@ -67,29 +68,33 @@ type controls struct {
 
 // view is a snapshot of the state fields that background goroutines write.
 type view struct {
-	running  bool
-	status   string
-	speed    string
-	elapsed  string
-	checked  string
-	estimate string
-	results  []generator.Result
-	prefixes []string // prefixes the results were searched with
-	update   *updater.Release
+	running    bool
+	status     string
+	speed      string
+	gpuSpeed   string
+	elapsed    string
+	checked    string
+	gpuChecked string
+	estimate   string
+	results    []generator.Result
+	prefixes   []string // prefixes the results were searched with
+	update     *updater.Release
 }
 
 func (s *state) snapshot() view {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	v := view{
-		running:  s.running,
-		status:   s.status,
-		speed:    s.speed,
-		elapsed:  s.elapsed,
-		checked:  s.checked,
-		estimate: s.estimate,
-		results:  append([]generator.Result(nil), s.results...),
-		prefixes: s.matchPrefixes,
+		running:    s.running,
+		status:     s.status,
+		speed:      s.speed,
+		gpuSpeed:   s.gpuSpeed,
+		elapsed:    s.elapsed,
+		checked:    s.checked,
+		gpuChecked: s.gpuChecked,
+		estimate:   s.estimate,
+		results:    append([]generator.Result(nil), s.results...),
+		prefixes:   s.matchPrefixes,
 	}
 	if s.updateAvailable {
 		v.update = s.updateRelease
@@ -624,6 +629,21 @@ func layoutComputePanel(gtx layout.Context, th *material.Theme, s *state, c *con
 			)
 		})
 	}
+	// Parallel I2P search on GPU while searching Tor v3 on CPU
+	if s.gpuAvailable && s.network == address.NetworkTorV3 {
+		rows = append(rows, func(gtx layout.Context) layout.Dimensions {
+			return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+				layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+					gtx.Constraints.Min.X = gtx.Constraints.Max.X
+					return uiLabel(th, 14, "Also search I2P on GPU", colorText, font.SemiBold).Layout(gtx)
+				}),
+				layout.Rigid(hspace(16)),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return toggle(gtx, &c.dualGPUToggle)
+				}),
+			)
+		})
+	}
 	// Endless mode
 	rows = append(rows, func(gtx layout.Context) layout.Dimensions {
 		return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
@@ -708,11 +728,19 @@ func layoutLedger(gtx layout.Context, th *material.Theme, v view) layout.Dimensi
 			return layout.Inset{Top: unit.Dp(12), Bottom: unit.Dp(12)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 				return layout.Flex{}.Layout(gtx,
 					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-						return stat(gtx, th, "SPEED", v.speed, "keys/sec")
+						sub := ""
+						if v.gpuSpeed != "" {
+							sub = "+ " + v.gpuSpeed + " I2P GPU"
+						}
+						return stat(gtx, th, "SPEED", v.speed, "keys/sec", sub)
 					}),
 					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 						return layout.Inset{Left: unit.Dp(16)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-							return stat(gtx, th, "CHECKED", v.checked, "")
+							sub := ""
+							if v.gpuChecked != "" {
+								sub = "+ " + v.gpuChecked + " I2P GPU"
+							}
+							return stat(gtx, th, "CHECKED", v.checked, "", sub)
 						})
 					}),
 				)
@@ -721,22 +749,35 @@ func layoutLedger(gtx layout.Context, th *material.Theme, v view) layout.Dimensi
 	)
 }
 
-func stat(gtx layout.Context, th *material.Theme, label, value, unitText string) layout.Dimensions {
+func stat(gtx layout.Context, th *material.Theme, label, value, unitText, subText string) layout.Dimensions {
 	if value == "" {
 		value = "-"
 	}
 	gtx.Constraints.Min.X = gtx.Constraints.Max.X
-	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+	children := []layout.FlexChild{
 		layout.Rigid(sectionLabel(th, label)),
 		layout.Rigid(vspace(4)),
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			valLbl := monoLabel(th, 20, value, colorText, font.Bold)
+			valLbl.MaxLines = 1
+			unitLbl := monoLabel(th, 12, unitText, colorLabel, font.Normal)
+			unitLbl.MaxLines = 1
 			return layout.Flex{Alignment: layout.Baseline}.Layout(gtx,
-				layout.Rigid(monoLabel(th, 20, value, colorText, font.Bold).Layout),
+				layout.Rigid(valLbl.Layout),
 				layout.Rigid(hspace(6)),
-				layout.Rigid(monoLabel(th, 12, unitText, colorLabel, font.Normal).Layout),
+				layout.Rigid(unitLbl.Layout),
 			)
 		}),
-	)
+	}
+	if subText != "" {
+		subLbl := monoLabel(th, 12, subText, colorAccent, font.Medium)
+		subLbl.MaxLines = 1
+		children = append(children,
+			layout.Rigid(vspace(3)),
+			layout.Rigid(subLbl.Layout),
+		)
+	}
+	return layout.Flex{Axis: layout.Vertical}.Layout(gtx, children...)
 }
 
 func layoutResults(gtx layout.Context, th *material.Theme, c *controls, v view) layout.Dimensions {

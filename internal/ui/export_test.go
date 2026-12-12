@@ -21,10 +21,11 @@ func TestSaveResultToExports(t *testing.T) {
 			t.Fatalf("NewCandidate: %v", err)
 		}
 		res := generator.Result{Candidate: cand, Address: cand.FullAddress()}
-		if err := saveResult(exportsDir, address.NetworkI2P, res); err != nil {
+		pat := cand.Address()[:4]
+		if err := saveResult(exportsDir, address.NetworkI2P, res, pat); err != nil {
 			t.Fatalf("saveResult: %v", err)
 		}
-		expected := filepath.Join(exportsDir, cand.FullAddress()+".dat")
+		expected := filepath.Join(exportsDir, pat, cand.FullAddress()+".dat")
 		info, err := os.Stat(expected)
 		if err != nil {
 			t.Fatalf("expected file %s: %v", expected, err)
@@ -40,10 +41,11 @@ func TestSaveResultToExports(t *testing.T) {
 			t.Fatalf("NewCandidate: %v", err)
 		}
 		res := generator.Result{Candidate: cand, Address: cand.FullAddress()}
-		if err := saveResult(exportsDir, address.NetworkTorV3, res); err != nil {
+		pat := cand.Address()[:4]
+		if err := saveResult(exportsDir, address.NetworkTorV3, res, pat); err != nil {
 			t.Fatalf("saveResult: %v", err)
 		}
-		expectedDir := filepath.Join(exportsDir, cand.FullAddress())
+		expectedDir := filepath.Join(exportsDir, pat, cand.FullAddress())
 		for _, name := range []string{"hs_ed25519_secret_key", "hs_ed25519_public_key", "hostname"} {
 			p := filepath.Join(expectedDir, name)
 			info, err := os.Stat(p)

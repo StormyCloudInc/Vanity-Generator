@@ -508,6 +508,7 @@ func (s *state) start(w *app.Window) {
 	gen := generator.New(s.scheme, s.prefixes, s.cores, s.useGPU, gpuDeviceIndex)
 	speedKey := s.speedKey()
 	network := s.network
+	patterns := append([]string(nil), s.prefixes...)
 	ctx, cancel := context.WithCancel(context.Background())
 
 	doneCh := make(chan struct{})
@@ -542,10 +543,11 @@ func (s *state) start(w *app.Window) {
 		defer close(doneCh)
 		const maxResults = 100
 		for result := range resultCh {
+			pat := matchedPattern(result.Address, patterns)
 			var saveErr error
 			if dir, err := exportDir(); err != nil {
 				saveErr = err
-			} else if err := saveResult(dir, network, result); err != nil {
+			} else if err := saveResult(dir, network, result, pat); err != nil {
 				saveErr = err
 			}
 
@@ -573,7 +575,11 @@ func (s *state) start(w *app.Window) {
 				if saveErr != nil {
 					s.status = fmt.Sprintf("Found %d match(es) — save error: %s", count, saveErr)
 				} else if allSaved {
-					s.status = fmt.Sprintf("Found %d match(es) in %s — saved to exports", count, formatDuration(result.Duration))
+					if pat != "" {
+						s.status = fmt.Sprintf("Found %d match(es) in %s — saved to exports/%s", count, formatDuration(result.Duration), pat)
+					} else {
+						s.status = fmt.Sprintf("Found %d match(es) in %s — saved to exports", count, formatDuration(result.Duration))
+					}
 				} else {
 					s.status = fmt.Sprintf("Found %d match(es) in %s (some earlier saves failed)", count, formatDuration(result.Duration))
 				}
@@ -633,13 +639,33 @@ func exportDir() (string, error) {
 	return dir, nil
 }
 
-func saveResult(exportsDir string, network address.Network, r generator.Result) error {
+// matchedPattern returns the longest prefix in patterns that addr starts with
+// (used as the subfolder name inside exports/).
+func matchedPattern(addr string, patterns []string) string {
+	base := strings.TrimSuffix(strings.TrimSuffix(addr, ".b32.i2p"), ".onion")
+	best := ""
+	for _, p := range patterns {
+		if len(p) > len(best) && strings.HasPrefix(base, p) {
+			best = p
+		}
+	}
+	return best
+}
+
+func saveResult(exportsDir string, network address.Network, r generator.Result, pattern string) error {
+	targetDir := exportsDir
+	if pattern != "" {
+		targetDir = filepath.Join(exportsDir, pattern)
+		if err := os.MkdirAll(targetDir, 0700); err != nil {
+			return err
+		}
+	}
 	addr := r.Candidate.FullAddress()
 	switch network {
 	case address.NetworkTorV3:
-		return r.Candidate.SaveKeys(filepath.Join(exportsDir, addr))
+		return r.Candidate.SaveKeys(filepath.Join(targetDir, addr))
 	default:
-		return r.Candidate.SaveKeys(filepath.Join(exportsDir, addr+".dat"))
+		return r.Candidate.SaveKeys(filepath.Join(targetDir, addr+".dat"))
 	}
 }
 
@@ -648,6 +674,7 @@ func (s *state) save() {
 	results := make([]generator.Result, len(s.results))
 	copy(results, s.results)
 	network := s.network
+	patterns := append([]string(nil), s.matchPrefixes...)
 	s.mu.Unlock()
 	if len(results) == 0 {
 		return
@@ -665,7 +692,8 @@ func (s *state) save() {
 	saved := 0
 	var lastErr string
 	for _, r := range results {
-		if err := saveResult(exportsDir, network, r); err != nil {
+		pat := matchedPattern(r.Address, patterns)
+		if err := saveResult(exportsDir, network, r, pat); err != nil {
 			lastErr = err.Error()
 			continue
 		}

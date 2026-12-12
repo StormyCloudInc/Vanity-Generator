@@ -236,6 +236,23 @@ func (p *PrefixBits) Match(data []byte) bool {
 	return true
 }
 
+// Words returns the prefix bit pattern as big-endian uint32 words suitable for
+// comparing directly against SHA-256 state words h0..h7 (e.g. on a GPU).
+func (p *PrefixBits) Words() (want [8]uint32, mask [8]uint32, words uint32, never bool) {
+	if p.never {
+		return want, mask, 0, true
+	}
+	for i := 0; i < 8; i++ {
+		want[i] = binary.BigEndian.Uint32(p.want[i*4 : i*4+4])
+		mask[i] = binary.BigEndian.Uint32(p.mask[i*4 : i*4+4])
+	}
+	words = uint32((p.n + 3) / 4)
+	if words == 0 {
+		words = 1
+	}
+	return want, mask, words, false
+}
+
 // SaveKeys writes the destination and private keys to a file.
 // Format: destination (391) + encryption private key (256) + Ed25519 private seed (32) = 679 bytes
 func (d *Destination) SaveKeys(path string) error {

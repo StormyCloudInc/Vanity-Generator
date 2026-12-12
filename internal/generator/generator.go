@@ -28,27 +28,40 @@ type Stats struct {
 
 // Generator coordinates parallel vanity address searching.
 type Generator struct {
-	scheme    address.Scheme
-	prefixes  []string
-	numCores  int
-	useGPU    bool
-	gpuDevice int
-	cancel    context.CancelFunc
-	mu        sync.Mutex
+	scheme     address.Scheme
+	prefixes   []string
+	numCores   int
+	useGPU     bool
+	gpuDevices []int
+	cancel     context.CancelFunc
+	mu         sync.Mutex
 }
 
-// New creates a new vanity generator.
+// New creates a new vanity generator for a single GPU device.
 func New(scheme address.Scheme, prefixes []string, numCores int, useGPU bool, gpuDevice int) *Generator {
+	var devices []int
+	if useGPU {
+		devices = []int{gpuDevice}
+	}
+	return NewMultiGPU(scheme, prefixes, numCores, useGPU, devices)
+}
+
+// NewMultiGPU creates a new vanity generator that can utilize multiple GPU devices in parallel.
+func NewMultiGPU(scheme address.Scheme, prefixes []string, numCores int, useGPU bool, gpuDevices []int) *Generator {
 	lower := make([]string, len(prefixes))
 	for i, p := range prefixes {
 		lower[i] = strings.ToLower(p)
 	}
+	var devs []int
+	if useGPU && len(gpuDevices) > 0 {
+		devs = append([]int(nil), gpuDevices...)
+	}
 	return &Generator{
-		scheme:    scheme,
-		prefixes:  lower,
-		numCores:  numCores,
-		useGPU:    useGPU,
-		gpuDevice: gpuDevice,
+		scheme:     scheme,
+		prefixes:   lower,
+		numCores:   numCores,
+		useGPU:     useGPU,
+		gpuDevices: devs,
 	}
 }
 
@@ -105,15 +118,17 @@ func (g *Generator) Start(ctx context.Context) (<-chan Result, <-chan Stats) {
 	var workerWg sync.WaitGroup
 	var statsWg sync.WaitGroup
 
-	// Launch GPU worker if enabled and scheme supports it
+	// Launch GPU worker(s) if enabled and scheme supports it
 	cpuWorkerOffset := 0
-	if g.useGPU && g.scheme.SupportsGPU() && gpu.Available() {
-		cpuWorkerOffset = 1 // reserve workerID 0 counter space for GPU
-		workerWg.Add(1)
-		go func() {
-			defer workerWg.Done()
-			g.gpuWorker(ctx, &totalChecked, resultCh, startTime)
-		}()
+	if g.useGPU && g.scheme.SupportsGPU() && gpu.Available() && len(g.gpuDevices) > 0 {
+		cpuWorkerOffset = len(g.gpuDevices)
+		for slot, devIdx := range g.gpuDevices {
+			workerWg.Add(1)
+			go func(workerSlot, deviceIndex int) {
+				defer workerWg.Done()
+				g.gpuWorker(ctx, workerSlot, deviceIndex, &totalChecked, resultCh, startTime)
+			}(slot, devIdx)
+		}
 	}
 
 	// Launch CPU worker goroutines
@@ -175,7 +190,7 @@ func (g *Generator) Stop() {
 	}
 }
 
-func (g *Generator) gpuWorker(ctx context.Context, totalChecked *atomic.Uint64, resultCh chan<- Result, startTime time.Time) {
+func (g *Generator) gpuWorker(ctx context.Context, workerSlot, deviceIndex int, totalChecked *atomic.Uint64, resultCh chan<- Result, startTime time.Time) {
 	// GPU only works with I2P scheme (needs the raw destination template)
 	cand, err := g.scheme.NewCandidate()
 	if err != nil {
@@ -189,11 +204,12 @@ func (g *Generator) gpuWorker(ctx context.Context, totalChecked *atomic.Uint64, 
 	// Save the original template — the GPU kernel uses this for all batches.
 	origRaw := i2pCand.Dest.Raw
 
-	batchSize := uint64(1 << 22) // ~4M hashes per dispatch
+	batchSize := uint64(1 << 22) // initial ~4M hashes per dispatch (auto-tuned in OpenCL)
 	gpuW, err := gpu.NewWorker(gpu.WorkerConfig{
-		DeviceIndex: g.gpuDevice,
+		DeviceIndex: deviceIndex,
 		Template:    i2pCand.Dest.SearchTemplate(),
 		Prefix:      g.shortestPrefix(),
+		Prefixes:    g.prefixes,
 		BatchSize:   batchSize,
 	})
 	if err != nil {
@@ -201,7 +217,7 @@ func (g *Generator) gpuWorker(ctx context.Context, totalChecked *atomic.Uint64, 
 	}
 	defer gpuW.Close()
 
-	counter := uint64(0) // GPU uses workerID 0 counter space
+	counter := uint64(workerSlot) << 48 // dedicated counter space per GPU worker
 
 	for {
 		select {

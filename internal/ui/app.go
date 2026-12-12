@@ -114,6 +114,11 @@ func Run(w *app.Window) error {
 			s.gpuAvailable = true
 			s.gpuDevices = devices
 			s.useGPU = true
+			if len(devices) > 1 {
+				s.gpuDevice = -1 // All GPUs by default
+			} else {
+				s.gpuDevice = 0
+			}
 			s.mu.Unlock()
 			c.gpuToggle.Value = true
 			w.Invalidate()
@@ -337,6 +342,14 @@ func Run(w *app.Window) error {
 				s.useGPU = c.gpuToggle.Value
 				s.updateEstimate()
 			}
+			// Cycle GPU device when multiple GPUs are available
+			if !s.running && s.gpuAvailable && len(s.gpuDevices) > 1 && c.gpuSelectBtn.Clicked(gtx) {
+				s.gpuDevice++
+				if s.gpuDevice >= len(s.gpuDevices) {
+					s.gpuDevice = -1 // All GPUs
+				}
+				s.updateEstimate()
+			}
 
 			// Sync endless toggle
 			if !s.running && c.endlessToggle.Value != s.endless {
@@ -486,13 +499,18 @@ func (s *state) start(w *app.Window) {
 	s.matchPrefixes = append([]string(nil), s.prefixes...)
 	s.mu.Unlock()
 
-	// s.gpuDevice is a position in the filtered device list; the generator
-	// needs the backend's raw device index.
-	gpuDeviceIndex := s.gpuDevice
-	if s.gpuDevice >= 0 && s.gpuDevice < len(s.gpuDevices) {
-		gpuDeviceIndex = s.gpuDevices[s.gpuDevice].Index
+	// Build list of backend GPU device indices (-1 means all detected GPUs).
+	var gpuDeviceIndices []int
+	if s.useGPU && s.gpuAvailable && len(s.gpuDevices) > 0 {
+		if s.gpuDevice < 0 {
+			for _, d := range s.gpuDevices {
+				gpuDeviceIndices = append(gpuDeviceIndices, d.Index)
+			}
+		} else if s.gpuDevice < len(s.gpuDevices) {
+			gpuDeviceIndices = []int{s.gpuDevices[s.gpuDevice].Index}
+		}
 	}
-	gen := generator.New(s.scheme, s.prefixes, s.cores, s.useGPU, gpuDeviceIndex)
+	gen := generator.NewMultiGPU(s.scheme, s.prefixes, s.cores, s.useGPU, gpuDeviceIndices)
 	speedKey := s.speedKey()
 	ctx, cancel := context.WithCancel(context.Background())
 

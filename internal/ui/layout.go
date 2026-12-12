@@ -41,6 +41,7 @@ type controls struct {
 	copyBtn       widget.Clickable
 	coreSlider    widget.Float
 	gpuToggle     widget.Bool
+	gpuSelectBtn  widget.Clickable
 	endlessToggle widget.Bool
 	netI2PBtn     widget.Clickable
 	netTorBtn     widget.Clickable
@@ -609,12 +610,25 @@ func layoutComputePanel(gtx layout.Context, th *material.Theme, s *state, c *con
 				layout.Rigid(rowLabel("GPU")),
 				layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 					name := "Unknown GPU"
-					if len(s.gpuDevices) > s.gpuDevice {
+					if s.gpuDevice < 0 && len(s.gpuDevices) > 1 {
+						name = fmt.Sprintf("All GPUs (%d) · click to switch", len(s.gpuDevices))
+					} else if s.gpuDevice >= 0 && len(s.gpuDevices) > s.gpuDevice {
 						name = s.gpuDevices[s.gpuDevice].Name
+						if len(s.gpuDevices) > 1 {
+							name += " · click to switch"
+						}
 					}
 					lbl := monoLabel(th, 13, name, colorLabel, font.Normal)
 					lbl.MaxLines = 1
 					gtx.Constraints.Min.X = gtx.Constraints.Max.X
+					if len(s.gpuDevices) > 1 {
+						return c.gpuSelectBtn.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							if gtx.Enabled() {
+								pointer.CursorPointer.Add(gtx.Ops)
+							}
+							return lbl.Layout(gtx)
+						})
+					}
 					return lbl.Layout(gtx)
 				}),
 				layout.Rigid(hspace(16)),

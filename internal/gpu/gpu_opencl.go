@@ -16,8 +16,9 @@ package gpu
 #include <string.h>
 #include <stdio.h>
 
-// SHA-256 + Base32 prefix check OpenCL kernel
+// SHA-256 + multi-prefix bitmask OpenCL kernel (precomputed block 2, 16 counters/thread)
 static const char* kernelSource =
+"#define ITERS_PER_THREAD 16\n"
 "// SHA-256 round constants\n"
 "__constant uint K[64] = {\n"
 "    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5,\n"
@@ -38,12 +39,6 @@ static const char* kernelSource =
 "    0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2\n"
 "};\n"
 "\n"
-"__constant char B32[32] = {\n"
-"    'a','b','c','d','e','f','g','h','i','j','k','l','m',\n"
-"    'n','o','p','q','r','s','t','u','v','w','x','y','z',\n"
-"    '2','3','4','5','6','7'\n"
-"};\n"
-"\n"
 "uint rotr_u(uint x, uint n) { return (x >> n) | (x << (32 - n)); }\n"
 "uint ch_u(uint x, uint y, uint z) { return (x & y) ^ (~x & z); }\n"
 "uint maj_u(uint x, uint y, uint z) { return (x & y) ^ (x & z) ^ (y & z); }\n"
@@ -57,73 +52,80 @@ static const char* kernelSource =
 "\n"
 "__kernel void vanity_search(\n"
 "    __global const uint* tmpl,\n"
+"    __global const uint* block2_kw,\n"
 "    const ulong counter_base,\n"
-"    const uint prefix_len,\n"
-"    __global const char* prefix,\n"
+"    const uint num_prefixes,\n"
+"    __global const uint* want_words,\n"
+"    __global const uint* mask_words,\n"
+"    __global const uint* prefix_words,\n"
 "    __global int* match_found,\n"
 "    __global ulong* match_counter\n"
 ") {\n"
-"    ulong gid = get_global_id(0);\n"
-"    ulong counter = counter_base + gid;\n"
-"\n"
 "    if (*match_found != 0) return;\n"
 "\n"
-"    // Start from the SHA-256 state after the first five blocks of the\n"
-"    // destination, which never change. Only the last two blocks, already\n"
-"    // padded in the template, depend on the counter.\n"
-"    uint h0 = tmpl[0], h1 = tmpl[1], h2 = tmpl[2], h3 = tmpl[3];\n"
-"    uint h4 = tmpl[4], h5 = tmpl[5], h6 = tmpl[6], h7 = tmpl[7];\n"
+"    ulong gid = get_global_id(0);\n"
+"    ulong base = counter_base + gid * (ulong)ITERS_PER_THREAD;\n"
 "\n"
-"    for (uint block = 0; block < 2; block++) {\n"
+"    uint mh0 = tmpl[0], mh1 = tmpl[1], mh2 = tmpl[2], mh3 = tmpl[3];\n"
+"    uint mh4 = tmpl[4], mh5 = tmpl[5], mh6 = tmpl[6], mh7 = tmpl[7];\n"
+"\n"
+"    uint b1[16];\n"
+"    for (uint i = 2; i < 16; i++) b1[i] = tmpl[8 + i];\n"
+"\n"
+"    uint b2[64];\n"
+"    for (uint i = 0; i < 64; i++) b2[i] = block2_kw[i];\n"
+"\n"
+"    for (uint iter = 0; iter < ITERS_PER_THREAD; iter++) {\n"
+"        ulong counter = base + (ulong)iter;\n"
+"\n"
 "        uint w[64];\n"
-"        for (uint i = 0; i < 16; i++) w[i] = tmpl[8 + block * 16 + i];\n"
-"        if (block == 0) {\n"
-"            // The counter is the first 8 bytes of this block, little-endian\n"
-"            w[0] = bswap32_u((uint)counter);\n"
-"            w[1] = bswap32_u((uint)(counter >> 32));\n"
-"        }\n"
+"        w[0] = bswap32_u((uint)counter);\n"
+"        w[1] = bswap32_u((uint)(counter >> 32));\n"
+"        for (uint i = 2; i < 16; i++) w[i] = b1[i];\n"
 "        for (uint i = 16; i < 64; i++)\n"
 "            w[i] = sig1_u(w[i-2]) + w[i-7] + sig0_u(w[i-15]) + w[i-16];\n"
 "\n"
-"        uint a = h0, b = h1, c = h2, d = h3;\n"
-"        uint e = h4, f = h5, g = h6, h = h7;\n"
+"        uint a = mh0, b = mh1, c = mh2, d = mh3;\n"
+"        uint e = mh4, f = mh5, g = mh6, h = mh7;\n"
 "        for (uint i = 0; i < 64; i++) {\n"
 "            uint t1 = h + ep1_u(e) + ch_u(e, f, g) + K[i] + w[i];\n"
 "            uint t2 = ep0_u(a) + maj_u(a, b, c);\n"
 "            h = g; g = f; f = e; e = d + t1;\n"
 "            d = c; c = b; b = a; a = t1 + t2;\n"
 "        }\n"
+"        uint h0 = mh0 + a, h1 = mh1 + b, h2 = mh2 + c, h3 = mh3 + d;\n"
+"        uint h4 = mh4 + e, h5 = mh5 + f, h6 = mh6 + g, h7 = mh7 + h;\n"
+"\n"
+"        // Block 2: message schedule + K[i] precomputed on host\n"
+"        a = h0; b = h1; c = h2; d = h3;\n"
+"        e = h4; f = h5; g = h6; h = h7;\n"
+"        for (uint i = 0; i < 64; i++) {\n"
+"            uint t1 = h + ep1_u(e) + ch_u(e, f, g) + b2[i];\n"
+"            uint t2 = ep0_u(a) + maj_u(a, b, c);\n"
+"            h = g; g = f; f = e; e = d + t1;\n"
+"            d = c; c = b; b = a; a = t1 + t2;\n"
+"        }\n"
 "        h0 += a; h1 += b; h2 += c; h3 += d;\n"
 "        h4 += e; h5 += f; h6 += g; h7 += h;\n"
-"    }\n"
 "\n"
-"    uchar hash[32];\n"
-"    hash[0]=(h0>>24); hash[1]=(h0>>16); hash[2]=(h0>>8); hash[3]=h0;\n"
-"    hash[4]=(h1>>24); hash[5]=(h1>>16); hash[6]=(h1>>8); hash[7]=h1;\n"
-"    hash[8]=(h2>>24); hash[9]=(h2>>16); hash[10]=(h2>>8); hash[11]=h2;\n"
-"    hash[12]=(h3>>24); hash[13]=(h3>>16); hash[14]=(h3>>8); hash[15]=h3;\n"
-"    hash[16]=(h4>>24); hash[17]=(h4>>16); hash[18]=(h4>>8); hash[19]=h4;\n"
-"    hash[20]=(h5>>24); hash[21]=(h5>>16); hash[22]=(h5>>8); hash[23]=h5;\n"
-"    hash[24]=(h6>>24); hash[25]=(h6>>16); hash[26]=(h6>>8); hash[27]=h6;\n"
-"    hash[28]=(h7>>24); hash[29]=(h7>>16); hash[30]=(h7>>8); hash[31]=h7;\n"
-"\n"
-"    uint bit_offset = 0;\n"
-"    int match = 1;\n"
-"    for (uint i = 0; i < prefix_len; i++) {\n"
-"        uint byte_idx = bit_offset / 8;\n"
-"        uint bit_idx = bit_offset % 8;\n"
-"        uint val;\n"
-"        if (bit_idx <= 3)\n"
-"            val = (hash[byte_idx] >> (3 - bit_idx)) & 0x1f;\n"
-"        else\n"
-"            val = ((hash[byte_idx] << (bit_idx - 3)) | (hash[byte_idx + 1] >> (11 - bit_idx))) & 0x1f;\n"
-"        if (B32[val] != prefix[i]) { match = 0; break; }\n"
-"        bit_offset += 5;\n"
-"    }\n"
-"\n"
-"    if (match) {\n"
-"        if (atomic_cmpxchg(match_found, 0, 1) == 0) {\n"
-"            *match_counter = counter;\n"
+"        uint st[8] = { h0, h1, h2, h3, h4, h5, h6, h7 };\n"
+"        for (uint p = 0; p < num_prefixes; p++) {\n"
+"            uint off = p * 8;\n"
+"            if ((h0 & mask_words[off]) != want_words[off]) continue;\n"
+"            uint nw = prefix_words[p];\n"
+"            int ok = 1;\n"
+"            for (uint k = 1; k < nw; k++) {\n"
+"                if ((st[k] & mask_words[off + k]) != want_words[off + k]) {\n"
+"                    ok = 0;\n"
+"                    break;\n"
+"                }\n"
+"            }\n"
+"            if (ok) {\n"
+"                if (atomic_cmpxchg(match_found, 0, 1) == 0) {\n"
+"                    *match_counter = counter;\n"
+"                }\n"
+"                return;\n"
+"            }\n"
 "        }\n"
 "    }\n"
 "}\n";
@@ -134,11 +136,12 @@ typedef struct {
     cl_kernel kernel;
     cl_program program;
     cl_mem destBuf;
-    cl_mem prefixBuf;
+    cl_mem block2Buf;
+    cl_mem wantBuf;
+    cl_mem maskBuf;
+    cl_mem wordsBuf;
     cl_mem matchFoundBuf;
     cl_mem matchCounterBuf;
-    cl_ulong batchSize;
-    int prefixLen;
 } OpenCLWorker;
 
 static cl_device_id* g_devices = NULL;
@@ -292,9 +295,11 @@ int oclProbeDevice(int index) {
 }
 
 void* oclNewWorker(int deviceIndex, const unsigned char* destTemplate,
-                   const char* prefix, int prefixLen, unsigned long batchSize) {
+                   const unsigned int* block2KW,
+                   int numPrefixes, const unsigned int* wantWords,
+                   const unsigned int* maskWords, const unsigned int* prefixWords) {
     ensureInit();
-    if (deviceIndex < 0 || deviceIndex >= g_deviceCount) return NULL;
+    if (deviceIndex < 0 || deviceIndex >= g_deviceCount || numPrefixes <= 0) return NULL;
 
     cl_device_id dev = g_devices[deviceIndex];
     cl_int err;
@@ -331,8 +336,14 @@ void* oclNewWorker(int deviceIndex, const unsigned char* destTemplate,
 
     cl_mem destBuf = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
                                     160, (void*)destTemplate, &err);
-    cl_mem prefixBuf = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
-                                      prefixLen, (void*)prefix, &err);
+    cl_mem block2Buf = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
+                                      64 * sizeof(cl_uint), (void*)block2KW, &err);
+    cl_mem wantBuf = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
+                                    (size_t)numPrefixes * 8 * sizeof(cl_uint), (void*)wantWords, &err);
+    cl_mem maskBuf = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
+                                    (size_t)numPrefixes * 8 * sizeof(cl_uint), (void*)maskWords, &err);
+    cl_mem wordsBuf = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
+                                     (size_t)numPrefixes * sizeof(cl_uint), (void*)prefixWords, &err);
 
     int zero = 0;
     cl_mem matchFoundBuf = clCreateBuffer(ctx, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR,
@@ -343,12 +354,15 @@ void* oclNewWorker(int deviceIndex, const unsigned char* destTemplate,
 
     // Set static kernel args
     clSetKernelArg(kern, 0, sizeof(cl_mem), &destBuf);
-    // arg 1 (counter_base) set per batch
-    cl_uint pl = (cl_uint)prefixLen;
-    clSetKernelArg(kern, 2, sizeof(cl_uint), &pl);
-    clSetKernelArg(kern, 3, sizeof(cl_mem), &prefixBuf);
-    clSetKernelArg(kern, 4, sizeof(cl_mem), &matchFoundBuf);
-    clSetKernelArg(kern, 5, sizeof(cl_mem), &matchCounterBuf);
+    clSetKernelArg(kern, 1, sizeof(cl_mem), &block2Buf);
+    // arg 2 (counter_base) set per batch
+    cl_uint np = (cl_uint)numPrefixes;
+    clSetKernelArg(kern, 3, sizeof(cl_uint), &np);
+    clSetKernelArg(kern, 4, sizeof(cl_mem), &wantBuf);
+    clSetKernelArg(kern, 5, sizeof(cl_mem), &maskBuf);
+    clSetKernelArg(kern, 6, sizeof(cl_mem), &wordsBuf);
+    clSetKernelArg(kern, 7, sizeof(cl_mem), &matchFoundBuf);
+    clSetKernelArg(kern, 8, sizeof(cl_mem), &matchCounterBuf);
 
     OpenCLWorker* w = (OpenCLWorker*)calloc(1, sizeof(OpenCLWorker));
     w->context = ctx;
@@ -356,18 +370,24 @@ void* oclNewWorker(int deviceIndex, const unsigned char* destTemplate,
     w->kernel = kern;
     w->program = prog;
     w->destBuf = destBuf;
-    w->prefixBuf = prefixBuf;
+    w->block2Buf = block2Buf;
+    w->wantBuf = wantBuf;
+    w->maskBuf = maskBuf;
+    w->wordsBuf = wordsBuf;
     w->matchFoundBuf = matchFoundBuf;
     w->matchCounterBuf = matchCounterBuf;
-    w->batchSize = (cl_ulong)batchSize;
-    w->prefixLen = prefixLen;
     return w;
 }
 
-unsigned long oclRunBatch(void* handle, unsigned long counterStart,
+unsigned long oclRunBatch(void* handle, unsigned long counterStart, unsigned long batchSize,
                           int* matchFound, unsigned long* matchCounter) {
     OpenCLWorker* w = (OpenCLWorker*)handle;
     if (!w) return 0;
+
+    // Each thread checks 16 consecutive counters
+    size_t globalSize = (size_t)(batchSize / 16);
+    if (globalSize == 0) globalSize = 1;
+    unsigned long actualBatch = (unsigned long)globalSize * 16UL;
 
     // Reset match_found
     int zero = 0;
@@ -375,10 +395,9 @@ unsigned long oclRunBatch(void* handle, unsigned long counterStart,
 
     // Set counter_base arg
     cl_ulong cb = (cl_ulong)counterStart;
-    clSetKernelArg(w->kernel, 1, sizeof(cl_ulong), &cb);
+    clSetKernelArg(w->kernel, 2, sizeof(cl_ulong), &cb);
 
     // Dispatch
-    size_t globalSize = (size_t)w->batchSize;
     cl_int err = clEnqueueNDRangeKernel(w->queue, w->kernel, 1, NULL, &globalSize, NULL, 0, NULL, NULL);
     if (err != CL_SUCCESS) return 0;
 
@@ -388,11 +407,13 @@ unsigned long oclRunBatch(void* handle, unsigned long counterStart,
     int mf = 0;
     cl_ulong mc = 0;
     clEnqueueReadBuffer(w->queue, w->matchFoundBuf, CL_TRUE, 0, sizeof(int), &mf, 0, NULL, NULL);
-    clEnqueueReadBuffer(w->queue, w->matchCounterBuf, CL_TRUE, 0, sizeof(cl_ulong), &mc, 0, NULL, NULL);
+    if (mf != 0) {
+        clEnqueueReadBuffer(w->queue, w->matchCounterBuf, CL_TRUE, 0, sizeof(cl_ulong), &mc, 0, NULL, NULL);
+    }
 
     *matchFound = mf;
     *matchCounter = (unsigned long)mc;
-    return (unsigned long)w->batchSize;
+    return actualBatch;
 }
 
 void oclFreeWorker(void* handle) {
@@ -400,7 +421,10 @@ void oclFreeWorker(void* handle) {
     if (!w) return;
     clReleaseMemObject(w->matchCounterBuf);
     clReleaseMemObject(w->matchFoundBuf);
-    clReleaseMemObject(w->prefixBuf);
+    clReleaseMemObject(w->wordsBuf);
+    clReleaseMemObject(w->maskBuf);
+    clReleaseMemObject(w->wantBuf);
+    clReleaseMemObject(w->block2Buf);
     clReleaseMemObject(w->destBuf);
     clReleaseKernel(w->kernel);
     clReleaseProgram(w->program);
@@ -489,36 +513,61 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 		return nil, fmt.Errorf("no OpenCL GPU available")
 	}
 
-	cPrefix := C.CString(cfg.Prefix)
-	defer C.free(unsafe.Pointer(cPrefix))
+	prefixes := cfg.Prefixes
+	if len(prefixes) == 0 && cfg.Prefix != "" {
+		prefixes = []string{cfg.Prefix}
+	}
+	want, mask, words := CompilePrefixMasks(prefixes)
+	if len(words) == 0 {
+		return nil, fmt.Errorf("no valid prefixes for OpenCL worker")
+	}
+	block2KW := PrecomputeBlock2KW(cfg.Template)
 
 	handle := C.oclNewWorker(
 		C.int(cfg.DeviceIndex),
 		(*C.uchar)(unsafe.Pointer(&cfg.Template[0])),
-		cPrefix,
-		C.int(len(cfg.Prefix)),
-		C.ulong(cfg.BatchSize),
+		(*C.uint)(unsafe.Pointer(&block2KW[0])),
+		C.int(len(words)),
+		(*C.uint)(unsafe.Pointer(&want[0])),
+		(*C.uint)(unsafe.Pointer(&mask[0])),
+		(*C.uint)(unsafe.Pointer(&words[0])),
 	)
 	if handle == nil {
 		return nil, fmt.Errorf("failed to create OpenCL compute pipeline")
 	}
 
+	bs := cfg.BatchSize
+	if bs < 1<<20 {
+		bs = 1 << 22
+	}
 	return &Worker{
-		impl: &openclWorker{handle: handle},
+		impl: &openclWorker{handle: handle, batchSize: bs},
 	}, nil
 }
 
 type openclWorker struct {
-	handle unsafe.Pointer
+	handle    unsafe.Pointer
+	batchSize uint64
 }
 
 func (w *openclWorker) runBatch(counterStart uint64) (BatchResult, error) {
 	var matchFound C.int
 	var matchCounter C.ulong
 
-	checked := C.oclRunBatch(w.handle, C.ulong(counterStart), &matchFound, &matchCounter)
+	t0 := time.Now()
+	checked := C.oclRunBatch(w.handle, C.ulong(counterStart), C.ulong(w.batchSize), &matchFound, &matchCounter)
 	if checked == 0 {
 		return BatchResult{}, fmt.Errorf("OpenCL kernel execution failed")
+	}
+	elapsed := time.Since(t0)
+
+	// Dynamically tune batch size to target ~50-180ms per dispatch
+	if matchFound == 0 {
+		if elapsed < 40*time.Millisecond && w.batchSize < (1<<27) {
+			w.batchSize <<= 1
+		} else if elapsed > 200*time.Millisecond && w.batchSize > (1<<20) {
+			w.batchSize >>= 1
+		}
 	}
 
 	return BatchResult{

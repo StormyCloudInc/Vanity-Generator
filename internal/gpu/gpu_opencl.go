@@ -13,13 +13,15 @@ package gpu
 #endif
 
 #include <stdlib.h>
+#include <stdint.h>
 #include <string.h>
 #include <stdio.h>
 
-// SHA-256 + multi-prefix bitmask OpenCL kernel (precomputed block 2, 16 counters/thread)
+// SHA-256 + multi-prefix bitmask OpenCL kernel
+// Uses __constant memory for template/block2/masks, 16-word register ringbuffer
+// with unrolled 8-round groups (zero local memory spills), and 64 counters/thread.
 static const char* kernelSource =
-"#define ITERS_PER_THREAD 16\n"
-"// SHA-256 round constants\n"
+"#define ITERS_PER_THREAD 64\n"
 "__constant uint K[64] = {\n"
 "    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5,\n"
 "    0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,\n"
@@ -39,25 +41,64 @@ static const char* kernelSource =
 "    0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2\n"
 "};\n"
 "\n"
-"uint rotr_u(uint x, uint n) { return (x >> n) | (x << (32 - n)); }\n"
-"uint ch_u(uint x, uint y, uint z) { return (x & y) ^ (~x & z); }\n"
-"uint maj_u(uint x, uint y, uint z) { return (x & y) ^ (x & z) ^ (y & z); }\n"
-"uint ep0_u(uint x) { return rotr_u(x, 2) ^ rotr_u(x, 13) ^ rotr_u(x, 22); }\n"
-"uint ep1_u(uint x) { return rotr_u(x, 6) ^ rotr_u(x, 11) ^ rotr_u(x, 25); }\n"
-"uint sig0_u(uint x) { return rotr_u(x, 7) ^ rotr_u(x, 18) ^ (x >> 3); }\n"
-"uint sig1_u(uint x) { return rotr_u(x, 17) ^ rotr_u(x, 19) ^ (x >> 10); }\n"
-"uint bswap32_u(uint x) {\n"
-"    return (x >> 24) | ((x >> 8) & 0xff00) | ((x << 8) & 0xff0000) | (x << 24);\n"
+"inline uint rotr_u(uint x, uint n) { return rotate(x, (uint)(32 - n)); }\n"
+"inline uint ch_u(uint x, uint y, uint z) { return bitselect(z, y, x); }\n"
+"inline uint maj_u(uint x, uint y, uint z) { return bitselect(x, y, x ^ z); }\n"
+"inline uint ep0_u(uint x) { return rotr_u(x, 2) ^ rotr_u(x, 13) ^ rotr_u(x, 22); }\n"
+"inline uint ep1_u(uint x) { return rotr_u(x, 6) ^ rotr_u(x, 11) ^ rotr_u(x, 25); }\n"
+"inline uint sig0_u(uint x) { return rotr_u(x, 7) ^ rotr_u(x, 18) ^ (x >> 3); }\n"
+"inline uint sig1_u(uint x) { return rotr_u(x, 17) ^ rotr_u(x, 19) ^ (x >> 10); }\n"
+"inline uint bswap32_u(uint x) {\n"
+"    return (x >> 24) | ((x >> 8) & 0xff00u) | ((x << 8) & 0xff0000u) | (x << 24);\n"
 "}\n"
 "\n"
+"#define RND(a,b,c,d,e,f,g,h,kw) do { \\\n"
+"    uint t1 = (h) + ep1_u(e) + ch_u(e, f, g) + (kw); \\\n"
+"    uint t2 = ep0_u(a) + maj_u(a, b, c); \\\n"
+"    (d) += t1; \\\n"
+"    (h) = t1 + t2; \\\n"
+"} while (0)\n"
+"\n"
+"#define R8_B1_INIT(base) \\\n"
+"    RND(a,b,c,d,e,f,g,h, K[(base)+0] + w[(base)+0]); \\\n"
+"    RND(h,a,b,c,d,e,f,g, K[(base)+1] + w[(base)+1]); \\\n"
+"    RND(g,h,a,b,c,d,e,f, K[(base)+2] + w[(base)+2]); \\\n"
+"    RND(f,g,h,a,b,c,d,e, K[(base)+3] + w[(base)+3]); \\\n"
+"    RND(e,f,g,h,a,b,c,d, K[(base)+4] + w[(base)+4]); \\\n"
+"    RND(d,e,f,g,h,a,b,c, K[(base)+5] + w[(base)+5]); \\\n"
+"    RND(c,d,e,f,g,h,a,b, K[(base)+6] + w[(base)+6]); \\\n"
+"    RND(b,c,d,e,f,g,h,a, K[(base)+7] + w[(base)+7])\n"
+"\n"
+"#define EXP(i) (w[(i)&15] += sig1_u(w[((i)-2)&15]) + w[((i)-7)&15] + sig0_u(w[((i)-15)&15]))\n"
+"\n"
+"#define R8_B1_EXP(base) \\\n"
+"    RND(a,b,c,d,e,f,g,h, K[(base)+0] + EXP((base)+0)); \\\n"
+"    RND(h,a,b,c,d,e,f,g, K[(base)+1] + EXP((base)+1)); \\\n"
+"    RND(g,h,a,b,c,d,e,f, K[(base)+2] + EXP((base)+2)); \\\n"
+"    RND(f,g,h,a,b,c,d,e, K[(base)+3] + EXP((base)+3)); \\\n"
+"    RND(e,f,g,h,a,b,c,d, K[(base)+4] + EXP((base)+4)); \\\n"
+"    RND(d,e,f,g,h,a,b,c, K[(base)+5] + EXP((base)+5)); \\\n"
+"    RND(c,d,e,f,g,h,a,b, K[(base)+6] + EXP((base)+6)); \\\n"
+"    RND(b,c,d,e,f,g,h,a, K[(base)+7] + EXP((base)+7))\n"
+"\n"
+"#define R8_B2(base) \\\n"
+"    RND(a,b,c,d,e,f,g,h, block2_kw[(base)+0]); \\\n"
+"    RND(h,a,b,c,d,e,f,g, block2_kw[(base)+1]); \\\n"
+"    RND(g,h,a,b,c,d,e,f, block2_kw[(base)+2]); \\\n"
+"    RND(f,g,h,a,b,c,d,e, block2_kw[(base)+3]); \\\n"
+"    RND(e,f,g,h,a,b,c,d, block2_kw[(base)+4]); \\\n"
+"    RND(d,e,f,g,h,a,b,c, block2_kw[(base)+5]); \\\n"
+"    RND(c,d,e,f,g,h,a,b, block2_kw[(base)+6]); \\\n"
+"    RND(b,c,d,e,f,g,h,a, block2_kw[(base)+7])\n"
+"\n"
 "__kernel void vanity_search(\n"
-"    __global const uint* tmpl,\n"
-"    __global const uint* block2_kw,\n"
+"    __constant const uint* tmpl,\n"
+"    __constant const uint* block2_kw,\n"
 "    const ulong counter_base,\n"
 "    const uint num_prefixes,\n"
-"    __global const uint* want_words,\n"
-"    __global const uint* mask_words,\n"
-"    __global const uint* prefix_words,\n"
+"    __constant const uint* want_words,\n"
+"    __constant const uint* mask_words,\n"
+"    __constant const uint* prefix_words,\n"
 "    __global int* match_found,\n"
 "    __global ulong* match_counter\n"
 ") {\n"
@@ -69,63 +110,51 @@ static const char* kernelSource =
 "    uint mh0 = tmpl[0], mh1 = tmpl[1], mh2 = tmpl[2], mh3 = tmpl[3];\n"
 "    uint mh4 = tmpl[4], mh5 = tmpl[5], mh6 = tmpl[6], mh7 = tmpl[7];\n"
 "\n"
-"    uint b1[16];\n"
-"    for (uint i = 2; i < 16; i++) b1[i] = tmpl[8 + i];\n"
-"\n"
-"    uint b2[64];\n"
-"    for (uint i = 0; i < 64; i++) b2[i] = block2_kw[i];\n"
-"\n"
 "    for (uint iter = 0; iter < ITERS_PER_THREAD; iter++) {\n"
 "        ulong counter = base + (ulong)iter;\n"
 "\n"
-"        uint w[64];\n"
+"        uint w[16];\n"
 "        w[0] = bswap32_u((uint)counter);\n"
 "        w[1] = bswap32_u((uint)(counter >> 32));\n"
-"        for (uint i = 2; i < 16; i++) w[i] = b1[i];\n"
-"        for (uint i = 16; i < 64; i++)\n"
-"            w[i] = sig1_u(w[i-2]) + w[i-7] + sig0_u(w[i-15]) + w[i-16];\n"
+"        w[2] = tmpl[10]; w[3] = tmpl[11]; w[4] = tmpl[12]; w[5] = tmpl[13];\n"
+"        w[6] = tmpl[14]; w[7] = tmpl[15]; w[8] = tmpl[16]; w[9] = tmpl[17];\n"
+"        w[10] = tmpl[18]; w[11] = tmpl[19]; w[12] = tmpl[20]; w[13] = tmpl[21];\n"
+"        w[14] = tmpl[22]; w[15] = tmpl[23];\n"
 "\n"
 "        uint a = mh0, b = mh1, c = mh2, d = mh3;\n"
 "        uint e = mh4, f = mh5, g = mh6, h = mh7;\n"
-"        for (uint i = 0; i < 64; i++) {\n"
-"            uint t1 = h + ep1_u(e) + ch_u(e, f, g) + K[i] + w[i];\n"
-"            uint t2 = ep0_u(a) + maj_u(a, b, c);\n"
-"            h = g; g = f; f = e; e = d + t1;\n"
-"            d = c; c = b; b = a; a = t1 + t2;\n"
-"        }\n"
+"        R8_B1_INIT(0);  R8_B1_INIT(8);\n"
+"        R8_B1_EXP(16);  R8_B1_EXP(24);  R8_B1_EXP(32);\n"
+"        R8_B1_EXP(40);  R8_B1_EXP(48);  R8_B1_EXP(56);\n"
 "        uint h0 = mh0 + a, h1 = mh1 + b, h2 = mh2 + c, h3 = mh3 + d;\n"
 "        uint h4 = mh4 + e, h5 = mh5 + f, h6 = mh6 + g, h7 = mh7 + h;\n"
 "\n"
-"        // Block 2: message schedule + K[i] precomputed on host\n"
+"        // Block 2: message schedule + K[i] precomputed in __constant memory\n"
 "        a = h0; b = h1; c = h2; d = h3;\n"
 "        e = h4; f = h5; g = h6; h = h7;\n"
-"        for (uint i = 0; i < 64; i++) {\n"
-"            uint t1 = h + ep1_u(e) + ch_u(e, f, g) + b2[i];\n"
-"            uint t2 = ep0_u(a) + maj_u(a, b, c);\n"
-"            h = g; g = f; f = e; e = d + t1;\n"
-"            d = c; c = b; b = a; a = t1 + t2;\n"
-"        }\n"
-"        h0 += a; h1 += b; h2 += c; h3 += d;\n"
-"        h4 += e; h5 += f; h6 += g; h7 += h;\n"
+"        R8_B2(0);  R8_B2(8);  R8_B2(16); R8_B2(24);\n"
+"        R8_B2(32); R8_B2(40); R8_B2(48); R8_B2(56);\n"
+"        h0 += a;\n"
 "\n"
-"        uint st[8] = { h0, h1, h2, h3, h4, h5, h6, h7 };\n"
 "        for (uint p = 0; p < num_prefixes; p++) {\n"
 "            uint off = p * 8;\n"
 "            if ((h0 & mask_words[off]) != want_words[off]) continue;\n"
 "            uint nw = prefix_words[p];\n"
-"            int ok = 1;\n"
-"            for (uint k = 1; k < nw; k++) {\n"
-"                if ((st[k] & mask_words[off + k]) != want_words[off + k]) {\n"
-"                    ok = 0;\n"
-"                    break;\n"
+"            if (nw > 1) {\n"
+"                uint st[8] = { h0, h1 + b, h2 + c, h3 + d, h4 + e, h5 + f, h6 + g, h7 + h };\n"
+"                int ok = 1;\n"
+"                for (uint k = 1; k < nw; k++) {\n"
+"                    if ((st[k] & mask_words[off + k]) != want_words[off + k]) {\n"
+"                        ok = 0;\n"
+"                        break;\n"
+"                    }\n"
 "                }\n"
+"                if (!ok) continue;\n"
 "            }\n"
-"            if (ok) {\n"
-"                if (atomic_cmpxchg(match_found, 0, 1) == 0) {\n"
-"                    *match_counter = counter;\n"
-"                }\n"
-"                return;\n"
+"            if (atomic_cmpxchg(match_found, 0, 1) == 0) {\n"
+"                *match_counter = counter;\n"
 "            }\n"
+"            return;\n"
 "        }\n"
 "    }\n"
 "}\n";
@@ -215,6 +244,12 @@ int oclAvailable(void) {
 int oclDeviceCount(void) {
     ensureInit();
     return g_deviceCount;
+}
+
+cl_device_id oclGetDevice(int index) {
+    ensureInit();
+    if (index < 0 || index >= g_deviceCount) return NULL;
+    return g_devices[index];
 }
 
 char* oclDeviceName(int index) {
@@ -379,15 +414,15 @@ void* oclNewWorker(int deviceIndex, const unsigned char* destTemplate,
     return w;
 }
 
-unsigned long oclRunBatch(void* handle, unsigned long counterStart, unsigned long batchSize,
-                          int* matchFound, unsigned long* matchCounter) {
+uint64_t oclRunBatch(void* handle, uint64_t counterStart, uint64_t batchSize,
+                     int* matchFound, uint64_t* matchCounter) {
     OpenCLWorker* w = (OpenCLWorker*)handle;
     if (!w) return 0;
 
-    // Each thread checks 16 consecutive counters
-    size_t globalSize = (size_t)(batchSize / 16);
+    // Each thread checks 64 consecutive counters
+    size_t globalSize = (size_t)(batchSize / 64);
     if (globalSize == 0) globalSize = 1;
-    unsigned long actualBatch = (unsigned long)globalSize * 16UL;
+    uint64_t actualBatch = (uint64_t)globalSize * 64ULL;
 
     // Reset match_found
     int zero = 0;
@@ -412,7 +447,7 @@ unsigned long oclRunBatch(void* handle, unsigned long counterStart, unsigned lon
     }
 
     *matchFound = mf;
-    *matchCounter = (unsigned long)mc;
+    *matchCounter = (uint64_t)mc;
     return actualBatch;
 }
 
@@ -537,8 +572,8 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 	}
 
 	bs := cfg.BatchSize
-	if bs < 1<<20 {
-		bs = 1 << 22
+	if bs < 1<<24 {
+		bs = 1 << 25 // start at ~33.5M hashes to saturate modern GPUs immediately
 	}
 	return &Worker{
 		impl: &openclWorker{handle: handle, batchSize: bs},
@@ -552,10 +587,10 @@ type openclWorker struct {
 
 func (w *openclWorker) runBatch(counterStart uint64) (BatchResult, error) {
 	var matchFound C.int
-	var matchCounter C.ulong
+	var matchCounter C.uint64_t
 
 	t0 := time.Now()
-	checked := C.oclRunBatch(w.handle, C.ulong(counterStart), C.ulong(w.batchSize), &matchFound, &matchCounter)
+	checked := C.oclRunBatch(w.handle, C.uint64_t(counterStart), C.uint64_t(w.batchSize), &matchFound, &matchCounter)
 	if checked == 0 {
 		return BatchResult{}, fmt.Errorf("OpenCL kernel execution failed")
 	}
@@ -563,9 +598,9 @@ func (w *openclWorker) runBatch(counterStart uint64) (BatchResult, error) {
 
 	// Dynamically tune batch size to target ~50-180ms per dispatch
 	if matchFound == 0 {
-		if elapsed < 40*time.Millisecond && w.batchSize < (1<<27) {
+		if elapsed < 40*time.Millisecond && w.batchSize < (1<<28) {
 			w.batchSize <<= 1
-		} else if elapsed > 200*time.Millisecond && w.batchSize > (1<<20) {
+		} else if elapsed > 200*time.Millisecond && w.batchSize > (1<<21) {
 			w.batchSize >>= 1
 		}
 	}

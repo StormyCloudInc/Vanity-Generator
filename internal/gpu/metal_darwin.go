@@ -10,6 +10,7 @@ package gpu
 import "C"
 import (
 	"fmt"
+	"time"
 	"unsafe"
 )
 
@@ -50,36 +51,60 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 		return nil, fmt.Errorf("no Metal GPU available")
 	}
 
-	cPrefix := C.CString(cfg.Prefix)
-	defer C.free(unsafe.Pointer(cPrefix))
+	prefixes := cfg.Prefixes
+	if len(prefixes) == 0 && cfg.Prefix != "" {
+		prefixes = []string{cfg.Prefix}
+	}
+	want, mask, words := CompilePrefixMasks(prefixes)
+	if len(words) == 0 {
+		return nil, fmt.Errorf("no valid prefixes for Metal worker")
+	}
+	block2KW := PrecomputeBlock2KW(cfg.Template)
 
 	handle := C.metalNewWorker(
 		C.int(cfg.DeviceIndex),
 		(*C.uchar)(unsafe.Pointer(&cfg.Template[0])),
-		cPrefix,
-		C.int(len(cfg.Prefix)),
-		C.ulong(cfg.BatchSize),
+		(*C.uint)(unsafe.Pointer(&block2KW[0])),
+		C.int(len(words)),
+		(*C.uint)(unsafe.Pointer(&want[0])),
+		(*C.uint)(unsafe.Pointer(&mask[0])),
+		(*C.uint)(unsafe.Pointer(&words[0])),
 	)
 	if handle == nil {
 		return nil, fmt.Errorf("failed to create Metal compute pipeline")
 	}
 
+	bs := cfg.BatchSize
+	if bs < 1<<24 {
+		bs = 1 << 25
+	}
 	return &Worker{
-		impl: &metalWorker{handle: handle},
+		impl: &metalWorker{handle: handle, batchSize: bs},
 	}, nil
 }
 
 type metalWorker struct {
-	handle unsafe.Pointer
+	handle    unsafe.Pointer
+	batchSize uint64
 }
 
 func (w *metalWorker) runBatch(counterStart uint64) (BatchResult, error) {
 	var matchFound C.int
 	var matchCounter C.ulong
 
-	checked := C.metalRunBatch(w.handle, C.ulong(counterStart), &matchFound, &matchCounter)
+	t0 := time.Now()
+	checked := C.metalRunBatch(w.handle, C.ulong(counterStart), C.ulong(w.batchSize), &matchFound, &matchCounter)
 	if checked == 0 {
 		return BatchResult{}, fmt.Errorf("Metal kernel execution failed")
+	}
+	elapsed := time.Since(t0)
+
+	if matchFound == 0 {
+		if elapsed < 40*time.Millisecond && w.batchSize < (1<<28) {
+			w.batchSize <<= 1
+		} else if elapsed > 200*time.Millisecond && w.batchSize > (1<<21) {
+			w.batchSize >>= 1
+		}
 	}
 
 	return BatchResult{

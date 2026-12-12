@@ -6,12 +6,12 @@
 #include <string.h>
 #include "metal_bridge.h"
 
-// Embedded Metal shader source (SHA-256 + base32 prefix check)
+// Embedded Metal shader source (unrolled 16-word register SHA-256 + multi-prefix bitmasks)
 static NSString* const shaderSource = @"\n"
 "#include <metal_stdlib>\n"
 "using namespace metal;\n"
 "\n"
-"// SHA-256 round constants\n"
+"#define ITERS_PER_THREAD 64\n"
 "constant uint K[64] = {\n"
 "    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5,\n"
 "    0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,\n"
@@ -31,119 +31,124 @@ static NSString* const shaderSource = @"\n"
 "    0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2\n"
 "};\n"
 "\n"
-"// SHA-256 helper functions\n"
-"inline uint rotr(uint x, uint n) { return (x >> n) | (x << (32 - n)); }\n"
+"inline uint rotr(uint x, uint n) { return rotate(x, 32u - n); }\n"
 "inline uint ch(uint x, uint y, uint z) { return (x & y) ^ (~x & z); }\n"
 "inline uint maj(uint x, uint y, uint z) { return (x & y) ^ (x & z) ^ (y & z); }\n"
 "inline uint ep0(uint x) { return rotr(x, 2) ^ rotr(x, 13) ^ rotr(x, 22); }\n"
 "inline uint ep1(uint x) { return rotr(x, 6) ^ rotr(x, 11) ^ rotr(x, 25); }\n"
 "inline uint sig0(uint x) { return rotr(x, 7) ^ rotr(x, 18) ^ (x >> 3); }\n"
 "inline uint sig1(uint x) { return rotr(x, 17) ^ rotr(x, 19) ^ (x >> 10); }\n"
-"\n"
-"// Base32 alphabet\n"
-"constant char B32[32] = {\n"
-"    'a','b','c','d','e','f','g','h','i','j','k','l','m',\n"
-"    'n','o','p','q','r','s','t','u','v','w','x','y','z',\n"
-"    '2','3','4','5','6','7'\n"
-"};\n"
-"\n"
 "inline uint bswap32(uint x) {\n"
-"    return (x >> 24) | ((x >> 8) & 0xff00) | ((x << 8) & 0xff0000) | (x << 24);\n"
+"    return (x >> 24) | ((x >> 8) & 0xff00u) | ((x << 8) & 0xff0000u) | (x << 24);\n"
 "}\n"
+"\n"
+"#define RND(a,b,c,d,e,f,g,h,kw) do { \\\n"
+"    uint t1 = (h) + ep1(e) + ch(e, f, g) + (kw); \\\n"
+"    uint t2 = ep0(a) + maj(a, b, c); \\\n"
+"    (d) += t1; \\\n"
+"    (h) = t1 + t2; \\\n"
+"} while (0)\n"
+"\n"
+"#define R8_B1_INIT(base) \\\n"
+"    RND(a,b,c,d,e,f,g,h, K[(base)+0] + w[(base)+0]); \\\n"
+"    RND(h,a,b,c,d,e,f,g, K[(base)+1] + w[(base)+1]); \\\n"
+"    RND(g,h,a,b,c,d,e,f, K[(base)+2] + w[(base)+2]); \\\n"
+"    RND(f,g,h,a,b,c,d,e, K[(base)+3] + w[(base)+3]); \\\n"
+"    RND(e,f,g,h,a,b,c,d, K[(base)+4] + w[(base)+4]); \\\n"
+"    RND(d,e,f,g,h,a,b,c, K[(base)+5] + w[(base)+5]); \\\n"
+"    RND(c,d,e,f,g,h,a,b, K[(base)+6] + w[(base)+6]); \\\n"
+"    RND(b,c,d,e,f,g,h,a, K[(base)+7] + w[(base)+7])\n"
+"\n"
+"#define EXP(i) (w[(i)&15] += sig1(w[((i)-2)&15]) + w[((i)-7)&15] + sig0(w[((i)-15)&15]))\n"
+"\n"
+"#define R8_B1_EXP(base) \\\n"
+"    RND(a,b,c,d,e,f,g,h, K[(base)+0] + EXP((base)+0)); \\\n"
+"    RND(h,a,b,c,d,e,f,g, K[(base)+1] + EXP((base)+1)); \\\n"
+"    RND(g,h,a,b,c,d,e,f, K[(base)+2] + EXP((base)+2)); \\\n"
+"    RND(f,g,h,a,b,c,d,e, K[(base)+3] + EXP((base)+3)); \\\n"
+"    RND(e,f,g,h,a,b,c,d, K[(base)+4] + EXP((base)+4)); \\\n"
+"    RND(d,e,f,g,h,a,b,c, K[(base)+5] + EXP((base)+5)); \\\n"
+"    RND(c,d,e,f,g,h,a,b, K[(base)+6] + EXP((base)+6)); \\\n"
+"    RND(b,c,d,e,f,g,h,a, K[(base)+7] + EXP((base)+7])\n"
+"\n"
+"#define R8_B2(base) \\\n"
+"    RND(a,b,c,d,e,f,g,h, block2_kw[(base)+0]); \\\n"
+"    RND(h,a,b,c,d,e,f,g, block2_kw[(base)+1]); \\\n"
+"    RND(g,h,a,b,c,d,e,f, block2_kw[(base)+2]); \\\n"
+"    RND(f,g,h,a,b,c,d,e, block2_kw[(base)+3]); \\\n"
+"    RND(e,f,g,h,a,b,c,d, block2_kw[(base)+4]); \\\n"
+"    RND(d,e,f,g,h,a,b,c, block2_kw[(base)+5]); \\\n"
+"    RND(c,d,e,f,g,h,a,b, block2_kw[(base)+6]); \\\n"
+"    RND(b,c,d,e,f,g,h,a, block2_kw[(base)+7])\n"
 "\n"
 "struct VanityParams {\n"
 "    ulong counter_base;\n"
-"    uint prefix_len;\n"
-"    char prefix[64];\n"
+"    uint num_prefixes;\n"
 "};\n"
 "\n"
 "kernel void vanity_search(\n"
-"    device const uint* tmpl [[buffer(0)]],\n"
-"    device const VanityParams* params [[buffer(1)]],\n"
-"    device atomic_int* match_found [[buffer(2)]],\n"
-"    device ulong* match_counter [[buffer(3)]],\n"
+"    constant const uint* tmpl [[buffer(0)]],\n"
+"    constant const uint* block2_kw [[buffer(1)]],\n"
+"    constant const VanityParams& params [[buffer(2)]],\n"
+"    constant const uint* want_words [[buffer(3)]],\n"
+"    constant const uint* mask_words [[buffer(4)]],\n"
+"    constant const uint* prefix_words [[buffer(5)]],\n"
+"    device atomic_int* match_found [[buffer(6)]],\n"
+"    device ulong* match_counter [[buffer(7)]],\n"
 "    uint gid [[thread_position_in_grid]]\n"
 ") {\n"
-"    ulong counter = params->counter_base + (ulong)gid;\n"
-"    \n"
-"    // Early exit if another thread already found a match\n"
 "    if (atomic_load_explicit(match_found, memory_order_relaxed) != 0) return;\n"
-"    \n"
-"    // Start from the SHA-256 state after the first five blocks of the\n"
-"    // destination, which never change. Only the last two blocks, already\n"
-"    // padded in the template, depend on the counter.\n"
-"    uint h0 = tmpl[0], h1 = tmpl[1], h2 = tmpl[2], h3 = tmpl[3];\n"
-"    uint h4 = tmpl[4], h5 = tmpl[5], h6 = tmpl[6], h7 = tmpl[7];\n"
-"    \n"
-"    for (uint block = 0; block < 2; block++) {\n"
-"        uint w[64];\n"
-"        \n"
-"        // Load message schedule W[0..15]\n"
-"        for (uint i = 0; i < 16; i++) {\n"
-"            w[i] = tmpl[8 + block * 16 + i];\n"
-"        }\n"
-"        if (block == 0) {\n"
-"            // The counter is the first 8 bytes of this block, little-endian\n"
-"            w[0] = bswap32((uint)counter);\n"
-"            w[1] = bswap32((uint)(counter >> 32));\n"
-"        }\n"
-"        \n"
-"        // Extend W[16..63]\n"
-"        for (uint i = 16; i < 64; i++) {\n"
-"            w[i] = sig1(w[i-2]) + w[i-7] + sig0(w[i-15]) + w[i-16];\n"
-"        }\n"
-"        \n"
-"        // Compression\n"
-"        uint a = h0, b = h1, c = h2, d = h3;\n"
-"        uint e = h4, f = h5, g = h6, h = h7;\n"
-"        \n"
-"        for (uint i = 0; i < 64; i++) {\n"
-"            uint t1 = h + ep1(e) + ch(e, f, g) + K[i] + w[i];\n"
-"            uint t2 = ep0(a) + maj(a, b, c);\n"
-"            h = g; g = f; f = e; e = d + t1;\n"
-"            d = c; c = b; b = a; a = t1 + t2;\n"
-"        }\n"
-"        \n"
-"        h0 += a; h1 += b; h2 += c; h3 += d;\n"
-"        h4 += e; h5 += f; h6 += g; h7 += h;\n"
-"    }\n"
-"    \n"
-"    // Extract hash bytes (only need enough for prefix check)\n"
-"    uchar hash[32];\n"
-"    hash[0] = (h0 >> 24); hash[1] = (h0 >> 16); hash[2] = (h0 >> 8); hash[3] = h0;\n"
-"    hash[4] = (h1 >> 24); hash[5] = (h1 >> 16); hash[6] = (h1 >> 8); hash[7] = h1;\n"
-"    hash[8] = (h2 >> 24); hash[9] = (h2 >> 16); hash[10] = (h2 >> 8); hash[11] = h2;\n"
-"    hash[12] = (h3 >> 24); hash[13] = (h3 >> 16); hash[14] = (h3 >> 8); hash[15] = h3;\n"
-"    hash[16] = (h4 >> 24); hash[17] = (h4 >> 16); hash[18] = (h4 >> 8); hash[19] = h4;\n"
-"    hash[20] = (h5 >> 24); hash[21] = (h5 >> 16); hash[22] = (h5 >> 8); hash[23] = h5;\n"
-"    hash[24] = (h6 >> 24); hash[25] = (h6 >> 16); hash[26] = (h6 >> 8); hash[27] = h6;\n"
-"    hash[28] = (h7 >> 24); hash[29] = (h7 >> 16); hash[30] = (h7 >> 8); hash[31] = h7;\n"
-"    \n"
-"    // Base32 encode and compare prefix\n"
-"    uint prefix_len = params->prefix_len;\n"
-"    uint bit_offset = 0;\n"
-"    bool match = true;\n"
-"    for (uint i = 0; i < prefix_len && match; i++) {\n"
-"        uint byte_idx = bit_offset / 8;\n"
-"        uint bit_idx = bit_offset % 8;\n"
-"        uint val;\n"
-"        if (bit_idx <= 3) {\n"
-"            val = (hash[byte_idx] >> (3 - bit_idx)) & 0x1f;\n"
-"        } else {\n"
-"            val = ((hash[byte_idx] << (bit_idx - 3)) | (hash[byte_idx + 1] >> (11 - bit_idx))) & 0x1f;\n"
-"        }\n"
-"        if (B32[val] != params->prefix[i]) {\n"
-"            match = false;\n"
-"        }\n"
-"        bit_offset += 5;\n"
-"    }\n"
-"    \n"
-"    if (match) {\n"
-"        // Atomically signal match (only first match wins)\n"
-"        int expected = 0;\n"
-"        if (atomic_compare_exchange_weak_explicit(match_found, &expected, 1,\n"
-"                memory_order_relaxed, memory_order_relaxed)) {\n"
-"            *match_counter = counter;\n"
+"\n"
+"    ulong base = params.counter_base + (ulong)gid * (ulong)ITERS_PER_THREAD;\n"
+"    uint mh0 = tmpl[0], mh1 = tmpl[1], mh2 = tmpl[2], mh3 = tmpl[3];\n"
+"    uint mh4 = tmpl[4], mh5 = tmpl[5], mh6 = tmpl[6], mh7 = tmpl[7];\n"
+"\n"
+"    for (uint iter = 0; iter < ITERS_PER_THREAD; iter++) {\n"
+"        ulong counter = base + (ulong)iter;\n"
+"\n"
+"        uint w[16];\n"
+"        w[0] = bswap32((uint)counter);\n"
+"        w[1] = bswap32((uint)(counter >> 32));\n"
+"        w[2] = tmpl[10]; w[3] = tmpl[11]; w[4] = tmpl[12]; w[5] = tmpl[13];\n"
+"        w[6] = tmpl[14]; w[7] = tmpl[15]; w[8] = tmpl[16]; w[9] = tmpl[17];\n"
+"        w[10] = tmpl[18]; w[11] = tmpl[19]; w[12] = tmpl[20]; w[13] = tmpl[21];\n"
+"        w[14] = tmpl[22]; w[15] = tmpl[23];\n"
+"\n"
+"        uint a = mh0, b = mh1, c = mh2, d = mh3;\n"
+"        uint e = mh4, f = mh5, g = mh6, h = mh7;\n"
+"        R8_B1_INIT(0);  R8_B1_INIT(8);\n"
+"        R8_B1_EXP(16);  R8_B1_EXP(24);  R8_B1_EXP(32);\n"
+"        R8_B1_EXP(40);  R8_B1_EXP(48);  R8_B1_EXP(56);\n"
+"        uint h0 = mh0 + a, h1 = mh1 + b, h2 = mh2 + c, h3 = mh3 + d;\n"
+"        uint h4 = mh4 + e, h5 = mh5 + f, h6 = mh6 + g, h7 = mh7 + h;\n"
+"\n"
+"        a = h0; b = h1; c = h2; d = h3;\n"
+"        e = h4; f = h5; g = h6; h = h7;\n"
+"        R8_B2(0);  R8_B2(8);  R8_B2(16); R8_B2(24);\n"
+"        R8_B2(32); R8_B2(40); R8_B2(48); R8_B2(56);\n"
+"        h0 += a;\n"
+"\n"
+"        for (uint p = 0; p < params.num_prefixes; p++) {\n"
+"            uint off = p * 8;\n"
+"            if ((h0 & mask_words[off]) != want_words[off]) continue;\n"
+"            uint nw = prefix_words[p];\n"
+"            if (nw > 1) {\n"
+"                uint st[8] = { h0, h1 + b, h2 + c, h3 + d, h4 + e, h5 + f, h6 + g, h7 + h };\n"
+"                bool ok = true;\n"
+"                for (uint k = 1; k < nw; k++) {\n"
+"                    if ((st[k] & mask_words[off + k]) != want_words[off + k]) {\n"
+"                        ok = false;\n"
+"                        break;\n"
+"                    }\n"
+"                }\n"
+"                if (!ok) continue;\n"
+"            }\n"
+"            int expected = 0;\n"
+"            if (atomic_compare_exchange_weak_explicit(match_found, &expected, 1,\n"
+"                    memory_order_relaxed, memory_order_relaxed)) {\n"
+"                *match_counter = counter;\n"
+"            }\n"
+"            return;\n"
 "        }\n"
 "    }\n"
 "}\n";
@@ -155,18 +160,19 @@ typedef struct {
     id<MTLCommandQueue> queue;
     id<MTLComputePipelineState> pipeline;
     id<MTLBuffer> destBuf;
+    id<MTLBuffer> block2Buf;
     id<MTLBuffer> paramsBuf;
+    id<MTLBuffer> wantBuf;
+    id<MTLBuffer> maskBuf;
+    id<MTLBuffer> wordsBuf;
     id<MTLBuffer> matchFoundBuf;
     id<MTLBuffer> matchCounterBuf;
-    NSUInteger batchSize;
     NSUInteger maxThreadsPerGroup;
 } MetalWorker;
 
-// Packed to match shader struct
 typedef struct __attribute__((packed)) {
     uint64_t counter_base;
-    uint32_t prefix_len;
-    char prefix[64];
+    uint32_t num_prefixes;
 } VanityParams;
 
 int metalAvailable(void) {
@@ -205,8 +211,11 @@ char** metalListDevices(int* count) {
 }
 
 void* metalNewWorker(int deviceIndex, const unsigned char* destTemplate,
-                     const char* prefix, int prefixLen, unsigned long batchSize) {
+                     const unsigned int* block2KW,
+                     int numPrefixes, const unsigned int* wantWords,
+                     const unsigned int* maskWords, const unsigned int* prefixWords) {
     @autoreleasepool {
+        if (numPrefixes <= 0) return NULL;
         // Get device
         id<MTLDevice> device = nil;
         NSArray<id<MTLDevice>>* devices = MTLCopyAllDevices();
@@ -247,16 +256,26 @@ void* metalNewWorker(int deviceIndex, const unsigned char* destTemplate,
         id<MTLBuffer> destBuf = [device newBufferWithBytes:destTemplate
                                                     length:160
                                                    options:MTLResourceStorageModeShared];
+        id<MTLBuffer> block2Buf = [device newBufferWithBytes:block2KW
+                                                      length:64 * sizeof(uint32_t)
+                                                     options:MTLResourceStorageModeShared];
 
         VanityParams params;
-        memset(&params, 0, sizeof(params));
         params.counter_base = 0;
-        params.prefix_len = (uint32_t)prefixLen;
-        memcpy(params.prefix, prefix, prefixLen < 64 ? prefixLen : 63);
+        params.num_prefixes = (uint32_t)numPrefixes;
 
         id<MTLBuffer> paramsBuf = [device newBufferWithBytes:&params
                                                       length:sizeof(VanityParams)
                                                      options:MTLResourceStorageModeShared];
+        id<MTLBuffer> wantBuf = [device newBufferWithBytes:wantWords
+                                                    length:(NSUInteger)numPrefixes * 8 * sizeof(uint32_t)
+                                                   options:MTLResourceStorageModeShared];
+        id<MTLBuffer> maskBuf = [device newBufferWithBytes:maskWords
+                                                    length:(NSUInteger)numPrefixes * 8 * sizeof(uint32_t)
+                                                   options:MTLResourceStorageModeShared];
+        id<MTLBuffer> wordsBuf = [device newBufferWithBytes:prefixWords
+                                                     length:(NSUInteger)numPrefixes * sizeof(uint32_t)
+                                                    options:MTLResourceStorageModeShared];
 
         int32_t zero = 0;
         id<MTLBuffer> matchFoundBuf = [device newBufferWithBytes:&zero
@@ -274,10 +293,13 @@ void* metalNewWorker(int deviceIndex, const unsigned char* destTemplate,
         worker->queue = queue;
         worker->pipeline = pipeline;
         worker->destBuf = destBuf;
+        worker->block2Buf = block2Buf;
         worker->paramsBuf = paramsBuf;
+        worker->wantBuf = wantBuf;
+        worker->maskBuf = maskBuf;
+        worker->wordsBuf = wordsBuf;
         worker->matchFoundBuf = matchFoundBuf;
         worker->matchCounterBuf = matchCounterBuf;
-        worker->batchSize = (NSUInteger)batchSize;
         worker->maxThreadsPerGroup = [pipeline maxTotalThreadsPerThreadgroup];
 
         // Retain Objective-C objects
@@ -285,7 +307,11 @@ void* metalNewWorker(int deviceIndex, const unsigned char* destTemplate,
         CFRetain((__bridge CFTypeRef)queue);
         CFRetain((__bridge CFTypeRef)pipeline);
         CFRetain((__bridge CFTypeRef)destBuf);
+        CFRetain((__bridge CFTypeRef)block2Buf);
         CFRetain((__bridge CFTypeRef)paramsBuf);
+        CFRetain((__bridge CFTypeRef)wantBuf);
+        CFRetain((__bridge CFTypeRef)maskBuf);
+        CFRetain((__bridge CFTypeRef)wordsBuf);
         CFRetain((__bridge CFTypeRef)matchFoundBuf);
         CFRetain((__bridge CFTypeRef)matchCounterBuf);
 
@@ -293,11 +319,15 @@ void* metalNewWorker(int deviceIndex, const unsigned char* destTemplate,
     }
 }
 
-unsigned long metalRunBatch(void* handle, unsigned long counterStart,
+unsigned long metalRunBatch(void* handle, unsigned long counterStart, unsigned long batchSize,
                             int* matchFound, unsigned long* matchCounter) {
     @autoreleasepool {
         MetalWorker* worker = (MetalWorker*)handle;
         if (!worker) return 0;
+
+        NSUInteger numThreads = (NSUInteger)(batchSize / 64);
+        if (numThreads == 0) numThreads = 1;
+        unsigned long actualBatch = (unsigned long)numThreads * 64UL;
 
         // Update params with new counter_base
         VanityParams* params = (VanityParams*)[worker->paramsBuf contents];
@@ -316,14 +346,18 @@ unsigned long metalRunBatch(void* handle, unsigned long counterStart,
 
         [encoder setComputePipelineState:worker->pipeline];
         [encoder setBuffer:worker->destBuf offset:0 atIndex:0];
-        [encoder setBuffer:worker->paramsBuf offset:0 atIndex:1];
-        [encoder setBuffer:worker->matchFoundBuf offset:0 atIndex:2];
-        [encoder setBuffer:worker->matchCounterBuf offset:0 atIndex:3];
+        [encoder setBuffer:worker->block2Buf offset:0 atIndex:1];
+        [encoder setBuffer:worker->paramsBuf offset:0 atIndex:2];
+        [encoder setBuffer:worker->wantBuf offset:0 atIndex:3];
+        [encoder setBuffer:worker->maskBuf offset:0 atIndex:4];
+        [encoder setBuffer:worker->wordsBuf offset:0 atIndex:5];
+        [encoder setBuffer:worker->matchFoundBuf offset:0 atIndex:6];
+        [encoder setBuffer:worker->matchCounterBuf offset:0 atIndex:7];
 
         // Calculate grid size
         NSUInteger threadGroupSize = worker->maxThreadsPerGroup;
         if (threadGroupSize > 256) threadGroupSize = 256;
-        MTLSize gridSize = MTLSizeMake(worker->batchSize, 1, 1);
+        MTLSize gridSize = MTLSizeMake(numThreads, 1, 1);
         MTLSize groupSize = MTLSizeMake(threadGroupSize, 1, 1);
 
         [encoder dispatchThreads:gridSize threadsPerThreadgroup:groupSize];
@@ -341,7 +375,7 @@ unsigned long metalRunBatch(void* handle, unsigned long counterStart,
         *matchFound = *(int32_t*)[worker->matchFoundBuf contents];
         *matchCounter = *(uint64_t*)[worker->matchCounterBuf contents];
 
-        return (unsigned long)worker->batchSize;
+        return actualBatch;
     }
 }
 
@@ -352,7 +386,11 @@ void metalFreeWorker(void* handle) {
 
         CFRelease((__bridge CFTypeRef)worker->matchCounterBuf);
         CFRelease((__bridge CFTypeRef)worker->matchFoundBuf);
+        CFRelease((__bridge CFTypeRef)worker->wordsBuf);
+        CFRelease((__bridge CFTypeRef)worker->maskBuf);
+        CFRelease((__bridge CFTypeRef)worker->wantBuf);
         CFRelease((__bridge CFTypeRef)worker->paramsBuf);
+        CFRelease((__bridge CFTypeRef)worker->block2Buf);
         CFRelease((__bridge CFTypeRef)worker->destBuf);
         CFRelease((__bridge CFTypeRef)worker->pipeline);
         CFRelease((__bridge CFTypeRef)worker->queue);

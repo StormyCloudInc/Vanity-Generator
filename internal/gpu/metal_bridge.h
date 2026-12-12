@@ -17,12 +17,14 @@ char** metalListDevices(int* count);
 // prefixLen: length of prefix
 // batchSize: number of hashes per dispatch
 void* metalNewWorker(int deviceIndex, const unsigned char* destTemplate,
-                     const char* prefix, int prefixLen, unsigned long batchSize);
+                     const unsigned int* block2KW,
+                     int numPrefixes, const unsigned int* wantWords,
+                     const unsigned int* maskWords, const unsigned int* prefixWords);
 
 // Runs one batch starting at counterStart.
 // Sets *matchFound to 1 if a match was found, *matchCounter to the matching counter.
-// Returns the number of hashes computed (batchSize), or 0 on error.
-unsigned long metalRunBatch(void* handle, unsigned long counterStart,
+// Returns the number of hashes computed, or 0 on error.
+unsigned long metalRunBatch(void* handle, unsigned long counterStart, unsigned long batchSize,
                             int* matchFound, unsigned long* matchCounter);
 
 // Releases all GPU resources.

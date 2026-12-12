@@ -37,8 +37,9 @@ const (
 type controls struct {
 	prefixEditor  widget.Editor
 	startBtn      widget.Clickable
-	saveBtn       widget.Clickable
-	copyBtn       widget.Clickable
+	saveBtn        widget.Clickable
+	copyBtn        widget.Clickable
+	openExportsBtn widget.Clickable
 	coreSlider    widget.Float
 	gpuToggle     widget.Bool
 	endlessToggle widget.Bool
@@ -60,6 +61,7 @@ type controls struct {
 	menuOpen       bool
 	menuBtn        widget.Clickable
 	menuScrim      widget.Clickable
+	menuExportsBtn widget.Clickable
 	menuReleaseBtn widget.Clickable
 	menuSiteBtn    widget.Clickable
 	menuDonateBtn  widget.Clickable
@@ -250,6 +252,11 @@ func layoutMenu(gtx layout.Context, th *material.Theme, c *controls) {
 
 	panel(gtx, 12, colorRaised, colorRaisedBdr, layout.UniformInset(unit.Dp(6)), func(gtx layout.Context) layout.Dimensions {
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return menuItem(gtx, th, &c.menuExportsBtn, "Open exports folder", func(gtx layout.Context) layout.Dimensions {
+					return arrowIcon(gtx, 16, colorLabel)
+				})
+			}),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return menuItem(gtx, th, &c.menuReleaseBtn, "Release notes", monoLabel(th, 12, version.Version, colorLabel, font.Normal).Layout)
 			}),
@@ -797,6 +804,10 @@ func layoutResults(gtx layout.Context, th *material.Theme, c *controls, v view) 
 				return layout.Flex{}.Layout(gtx,
 					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 						return actionBtn(gtx, th, &c.copyBtn, copyLabel, btnOnAccent, 44, 14)
+					}),
+					layout.Rigid(hspace(8)),
+					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+						return actionBtn(gtx, th, &c.openExportsBtn, "Open exports", btnOnAccent, 44, 14)
 					}),
 					layout.Rigid(hspace(8)),
 					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {

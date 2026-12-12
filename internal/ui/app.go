@@ -281,6 +281,11 @@ func Run(w *app.Window) error {
 			if c.saveBtn.Clicked(gtx) {
 				s.save()
 			}
+			if c.openExportsBtn.Clicked(gtx) {
+				if dir, err := exportDir(); err == nil {
+					openURL(dir)
+				}
+			}
 
 			// Handle network selector
 			if !s.running {
@@ -364,6 +369,12 @@ func Run(w *app.Window) error {
 			}
 			if c.menuOpen {
 				if c.menuScrim.Clicked(gtx) {
+					c.menuOpen = false
+				}
+				if c.menuExportsBtn.Clicked(gtx) {
+					if dir, err := exportDir(); err == nil {
+						openURL(dir)
+					}
 					c.menuOpen = false
 				}
 				if c.menuReleaseBtn.Clicked(gtx) {

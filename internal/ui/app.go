@@ -533,6 +533,7 @@ func (s *state) start(w *app.Window) {
 
 	go func() {
 		const maxResults = 100
+		var lastSound time.Time
 		for result := range resultCh {
 			s.mu.Lock()
 			s.results = append(s.results, result)
@@ -552,7 +553,8 @@ func (s *state) start(w *app.Window) {
 				}
 			}
 			s.mu.Unlock()
-			if soundEnabled {
+			if soundEnabled && time.Since(lastSound) >= 2*time.Second {
+				lastSound = time.Now()
 				go playMatchSound()
 			}
 			if !endless || hitLimit {

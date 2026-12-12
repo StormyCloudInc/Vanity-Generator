@@ -112,7 +112,11 @@ func (g *Generator) Start(ctx context.Context) (<-chan Result, <-chan Stats) {
 		workerWg.Add(1)
 		go func() {
 			defer workerWg.Done()
-			g.gpuWorker(ctx, &totalChecked, resultCh, startTime)
+			if g.scheme.Network() == address.NetworkTorV3 {
+				g.torGPUWorker(ctx, &totalChecked, resultCh, startTime)
+			} else {
+				g.gpuWorker(ctx, &totalChecked, resultCh, startTime)
+			}
 		}()
 	}
 
@@ -231,6 +235,49 @@ func (g *Generator) gpuWorker(ctx context.Context, totalChecked *atomic.Uint64, 
 			snapshot := i2pCand.Clone()
 			sendResult(ctx, resultCh, Result{
 				Candidate: snapshot,
+				Address:   addr,
+				Attempts:  totalChecked.Load(),
+				Duration:  time.Since(startTime),
+			})
+		}
+	}
+}
+
+func (g *Generator) torGPUWorker(ctx context.Context, totalChecked *atomic.Uint64, resultCh chan<- Result, startTime time.Time) {
+	cand, err := address.NewTorV3Candidate()
+	if err != nil {
+		return
+	}
+	torW, err := gpu.NewTorWorker(gpu.TorWorkerConfig{
+		DeviceIndex: g.gpuDevice,
+		StartPoint:  cand.Point(),
+		Prefixes:    g.prefixes,
+	})
+	if err != nil {
+		return
+	}
+	defer torW.Close()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+		res, err := torW.RunBatch()
+		if err != nil {
+			return
+		}
+		totalChecked.Add(res.Checked)
+		if res.Found {
+			matched := cand.Clone()
+			matched.AdvanceBy(res.MatchOffset)
+			addr := matched.FullAddress()
+			if !g.matchesAny(addr) {
+				continue
+			}
+			sendResult(ctx, resultCh, Result{
+				Candidate: matched,
 				Address:   addr,
 				Attempts:  totalChecked.Load(),
 				Duration:  time.Since(startTime),

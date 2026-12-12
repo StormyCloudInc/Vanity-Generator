@@ -1,5 +1,23 @@
 package gpu
 
+import "github.com/go-i2p/i2p-vanitygen/internal/destination"
+
+// CompilePrefixMasks converts lowercase base32 prefixes into flat uint32 arrays
+// for fast bitmask matching on a GPU.
+func CompilePrefixMasks(prefixes []string) (want []uint32, mask []uint32, words []uint32) {
+	for _, p := range prefixes {
+		pb := destination.NewPrefixBits(p)
+		w, m, nw, never := pb.Words()
+		if never {
+			continue
+		}
+		want = append(want, w[:]...)
+		mask = append(mask, m[:]...)
+		words = append(words, nw)
+	}
+	return want, mask, words
+}
+
 // Device represents a detected GPU compute device.
 type Device struct {
 	Name          string

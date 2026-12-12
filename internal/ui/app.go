@@ -452,7 +452,11 @@ func (s *state) defaultSpeed() float64 {
 	cores := float64(s.cores)
 	switch s.scheme.Network() {
 	case address.NetworkTorV3:
-		return 4_200_000 * cores
+		speed := 4_200_000 * cores
+		if gpuOn {
+			speed += 140_000_000
+		}
+		return speed
 	default:
 		speed := 13_000_000 * cores
 		if gpuOn {

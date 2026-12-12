@@ -413,11 +413,25 @@ func parsePatterns(raw string) []string {
 }
 
 // combinedAttempts returns the expected number of attempts to match ANY of the
-// configured valid prefixes, accounting for their combined hit probability.
+// configured valid prefixes, accounting for their combined hit probability and
+// excluding prefixes already covered by a shorter configured prefix.
 func (s *state) combinedAttempts() float64 {
-	totalProb := 0.0
+	var valid []string
 	for _, p := range s.prefixes {
-		if s.scheme.ValidatePrefix(p) != nil {
+		if s.scheme.ValidatePrefix(p) == nil {
+			valid = append(valid, p)
+		}
+	}
+	totalProb := 0.0
+	for _, p := range valid {
+		covered := false
+		for _, other := range valid {
+			if len(other) < len(p) && strings.HasPrefix(p, other) {
+				covered = true
+				break
+			}
+		}
+		if covered {
 			continue
 		}
 		a := s.scheme.EstimateAttempts(len(p))
@@ -438,6 +452,18 @@ func (s *state) combinedAttempts() float64 {
 func formatEstSeconds(seconds float64) string {
 	if seconds < 1 {
 		return "< 1s"
+	}
+	// Format >= 1 year directly in years to avoid overflowing time.Duration (~292 years).
+	const secondsPerYear = 365.25 * 86400
+	if seconds >= secondsPerYear {
+		years := seconds / secondsPerYear
+		if years >= 1e6 {
+			return fmt.Sprintf("~%.1e yrs", years)
+		}
+		if years >= 1000 {
+			return fmt.Sprintf("~%s yrs", formatNumber(years))
+		}
+		return fmt.Sprintf("~%.1f yrs", years)
 	}
 	return "~" + formatDuration(time.Duration(seconds*float64(time.Second)))
 }

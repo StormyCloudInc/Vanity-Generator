@@ -129,22 +129,42 @@ func (g *Generator) Start(ctx context.Context) (<-chan Result, <-chan Stats) {
 		}(i)
 	}
 
-	// Stats reporter
+	// Stats reporter (2-second rolling window so startup/GPU-init latency doesn't
+	// drag down the displayed keys/sec after Start/Restart)
 	statsWg.Add(1)
 	go func() {
 		defer statsWg.Done()
 		ticker := time.NewTicker(250 * time.Millisecond)
 		defer ticker.Stop()
+		type sample struct {
+			at      time.Time
+			checked uint64
+		}
+		const windowSize = 8 // 8 * 250ms = 2.0s rolling window
+		var ring [windowSize]sample
+		ring[0] = sample{at: startTime, checked: 0}
+		count := 1
+		head := 1
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case <-ticker.C:
+			case now := <-ticker.C:
 				checked := totalChecked.Load()
-				elapsed := time.Since(startTime)
+				elapsed := now.Sub(startTime)
+				oldest := ring[0]
+				if count == windowSize {
+					oldest = ring[head]
+				}
+				ring[head] = sample{at: now, checked: checked}
+				head = (head + 1) % windowSize
+				if count < windowSize {
+					count++
+				}
+				dt := now.Sub(oldest.at).Seconds()
 				kps := 0.0
-				if elapsed.Seconds() > 0 {
-					kps = float64(checked) / elapsed.Seconds()
+				if dt > 0 && checked >= oldest.checked {
+					kps = float64(checked-oldest.checked) / dt
 				}
 				select {
 				case statsCh <- Stats{

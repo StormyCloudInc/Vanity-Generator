@@ -478,6 +478,8 @@ import "C"
 import (
 	"encoding/binary"
 	"fmt"
+	"runtime"
+	"sync"
 	"unsafe"
 
 	"filippo.io/edwards25519"
@@ -500,22 +502,47 @@ func NewTorWorker(cfg TorWorkerConfig) (*TorWorker, error) {
 		return nil, fmt.Errorf("invalid Tor GPU worker config")
 	}
 
-	// Build SoA initial extended coordinates for all threads:
+	// Build SoA initial extended coordinates for all threads in parallel:
 	// thread gid starts at StartPoint + gid * torThreadStride * G.
 	var strideBuf [32]byte
 	binary.LittleEndian.PutUint64(strideBuf[:8], torThreadStride)
 	strideScalar, _ := edwards25519.NewScalar().SetCanonicalBytes(strideBuf[:])
 	stridePoint := new(edwards25519.Point).ScalarBaseMult(strideScalar)
 
-	cur := new(edwards25519.Point).Set(cfg.StartPoint)
 	initStates := make([]int32, torNumThreads*40)
-	for gid := 0; gid < torNumThreads; gid++ {
-		coords := torPointCoords(cur)
-		for k := 0; k < 40; k++ {
-			initStates[k*torNumThreads+gid] = coords[k]
-		}
-		cur.Add(cur, stridePoint)
+	workers := runtime.NumCPU()
+	if workers < 1 {
+		workers = 1
 	}
+	if workers > 16 {
+		workers = 16
+	}
+	chunk := (torNumThreads + workers - 1) / workers
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		startGid := w * chunk
+		if startGid >= torNumThreads {
+			break
+		}
+		endGid := min(startGid+chunk, torNumThreads)
+		wg.Add(1)
+		go func(from, to int) {
+			defer wg.Done()
+			var offBuf [32]byte
+			binary.LittleEndian.PutUint64(offBuf[:8], uint64(from)*torThreadStride)
+			offScalar, _ := edwards25519.NewScalar().SetCanonicalBytes(offBuf[:])
+			cur := new(edwards25519.Point).ScalarBaseMult(offScalar)
+			cur.Add(cur, cfg.StartPoint)
+			for gid := from; gid < to; gid++ {
+				coords := torPointCoords(cur)
+				for k := 0; k < 40; k++ {
+					initStates[k*torNumThreads+gid] = coords[k]
+				}
+				cur.Add(cur, stridePoint)
+			}
+		}(startGid, endGid)
+	}
+	wg.Wait()
 
 	genPrecomp := torGenPrecomp()
 	want, mask, words := CompilePrefixMasks(cfg.Prefixes)

@@ -7,6 +7,7 @@
 *.test
 *.out
 *.dat
+exports/
 *.tmp
 *.log
 .claude/

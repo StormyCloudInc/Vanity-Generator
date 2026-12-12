@@ -494,6 +494,7 @@ func (s *state) start(w *app.Window) {
 	}
 	gen := generator.New(s.scheme, s.prefixes, s.cores, s.useGPU, gpuDeviceIndex)
 	speedKey := s.speedKey()
+	network := s.network
 	ctx, cancel := context.WithCancel(context.Background())
 
 	s.mu.Lock()
@@ -524,20 +525,40 @@ func (s *state) start(w *app.Window) {
 
 	go func() {
 		const maxResults = 100
+		var lastSaveErr error
 		for result := range resultCh {
+			var saveErr error
+			if dir, err := exportDir(); err != nil {
+				saveErr = err
+			} else if err := saveResult(dir, network, result); err != nil {
+				saveErr = err
+			}
+			if saveErr != nil {
+				lastSaveErr = saveErr
+			}
+			allSaved := lastSaveErr == nil
+
 			s.mu.Lock()
 			s.results = append(s.results, result)
 			s.lastResult = &s.results[len(s.results)-1]
 			s.result = result.Address
-			s.saved = false
+			s.saved = allSaved
 			count := len(s.results)
 			endless := s.endless
 			hitLimit := endless && count >= maxResults
 			if hitLimit {
-				s.status = fmt.Sprintf("Limit reached — %d matches found", count)
+				if allSaved {
+					s.status = fmt.Sprintf("Limit reached — %d matches saved to exports", count)
+				} else {
+					s.status = fmt.Sprintf("Limit reached — %d matches found (save error: %s)", count, lastSaveErr)
+				}
 				s.running = false
 			} else {
-				s.status = fmt.Sprintf("Found %d match(es) in %s", count, formatDuration(result.Duration))
+				if saveErr != nil {
+					s.status = fmt.Sprintf("Found %d match(es) — save error: %s", count, saveErr)
+				} else {
+					s.status = fmt.Sprintf("Found %d match(es) in %s — saved to exports", count, formatDuration(result.Duration))
+				}
 				if !endless {
 					s.running = false
 				}
@@ -557,7 +578,11 @@ func (s *state) stop() {
 	s.running = false
 	count := len(s.results)
 	if count > 0 {
-		s.status = fmt.Sprintf("Stopped — %d match(es) found", count)
+		if s.saved {
+			s.status = fmt.Sprintf("Stopped — %d match(es) saved to exports", count)
+		} else {
+			s.status = fmt.Sprintf("Stopped — %d match(es) found", count)
+		}
 	} else {
 		s.status = "Stopped"
 	}
@@ -566,6 +591,29 @@ func (s *state) stop() {
 	}
 	s.mu.Unlock()
 	s.updateEstimate()
+}
+
+func exportDir() (string, error) {
+	// Save into an "exports" folder next to the executable, not the working directory
+	exePath, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	dir := filepath.Join(filepath.Dir(exePath), "exports")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return "", err
+	}
+	return dir, nil
+}
+
+func saveResult(exportsDir string, network address.Network, r generator.Result) error {
+	addr := r.Candidate.FullAddress()
+	switch network {
+	case address.NetworkTorV3:
+		return r.Candidate.SaveKeys(filepath.Join(exportsDir, addr))
+	default:
+		return r.Candidate.SaveKeys(filepath.Join(exportsDir, addr+".dat"))
+	}
 }
 
 func (s *state) save() {
@@ -578,34 +626,20 @@ func (s *state) save() {
 		return
 	}
 
-	// Save next to the executable, not the working directory
-	exePath, err := os.Executable()
+	exportsDir, err := exportDir()
 	if err != nil {
 		s.mu.Lock()
 		s.status = "Save error: " + err.Error()
 		s.mu.Unlock()
 		return
 	}
-	exeDir := filepath.Dir(exePath)
 
 	saved := 0
 	var lastErr string
 	for _, r := range results {
-		addr := r.Candidate.FullAddress()
-
-		switch network {
-		case address.NetworkTorV3:
-			savePath := filepath.Join(exeDir, addr)
-			if err := r.Candidate.SaveKeys(savePath); err != nil {
-				lastErr = err.Error()
-				continue
-			}
-		default:
-			savePath := filepath.Join(exeDir, addr+".dat")
-			if err := r.Candidate.SaveKeys(savePath); err != nil {
-				lastErr = err.Error()
-				continue
-			}
+		if err := saveResult(exportsDir, network, r); err != nil {
+			lastErr = err.Error()
+			continue
 		}
 		saved++
 	}
@@ -614,12 +648,12 @@ func (s *state) save() {
 	if lastErr != "" && saved == 0 {
 		s.status = "Save error: " + lastErr
 	} else if lastErr != "" {
-		s.status = fmt.Sprintf("%d of %d keys saved to %s (some failed)", saved, len(results), exeDir)
+		s.status = fmt.Sprintf("%d of %d keys saved to %s (some failed)", saved, len(results), exportsDir)
 	} else if saved == 1 {
-		s.status = "Keys saved to " + exeDir
+		s.status = "Keys saved to " + exportsDir
 		s.saved = true
 	} else {
-		s.status = fmt.Sprintf("%d keys saved to %s", saved, exeDir)
+		s.status = fmt.Sprintf("%d keys saved to %s", saved, exportsDir)
 		s.saved = true
 	}
 	s.mu.Unlock()

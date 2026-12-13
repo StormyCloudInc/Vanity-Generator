@@ -214,6 +214,12 @@ int oclDeviceCount(void) {
     return g_deviceCount;
 }
 
+cl_device_id oclGetDevice(int index) {
+    ensureInit();
+    if (index < 0 || index >= g_deviceCount) return NULL;
+    return g_devices[index];
+}
+
 char* oclDeviceName(int index) {
     ensureInit();
     if (index < 0 || index >= g_deviceCount) return strdup("Unknown");

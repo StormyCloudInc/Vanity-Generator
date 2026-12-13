@@ -38,6 +38,7 @@ type state struct {
 	elapsed       string
 	checked       string
 	estimate      string
+	longest       string // estimate for the longest prefix alone, set for an endless search
 	result        string
 	results       []generator.Result // all found results (endless mode)
 	lastResult    *generator.Result
@@ -341,6 +342,7 @@ func Run(w *app.Window) error {
 			// Sync endless toggle
 			if !s.running && c.endlessToggle.Value != s.endless {
 				s.endless = c.endlessToggle.Value
+				s.updateEstimate()
 			}
 
 			newPrefix := strings.ToLower(c.prefixEditor.Text())
@@ -473,6 +475,7 @@ func (s *state) updateEstimate() {
 	if anyAttempts == 0 {
 		s.mu.Lock()
 		s.estimate = "Awaiting input..."
+		s.longest = ""
 		s.mu.Unlock()
 		return
 	}
@@ -494,14 +497,16 @@ func (s *state) updateEstimate() {
 		keysPerSec = s.defaultSpeed()
 	}
 
-	anyEst := formatEstSeconds(anyAttempts / keysPerSec)
-	maxEst := formatEstSeconds(maxAttempts / keysPerSec)
-	est := anyEst
-	if len(s.prefixes) > 1 && maxEst != anyEst {
-		est = anyEst + " – " + maxEst
+	// A search stops at its first match, so that is the wait to show. An
+	// endless search goes on, and the longest prefix is the last to turn up.
+	est := formatEstSeconds(anyAttempts / keysPerSec)
+	longest := ""
+	if maxEst := formatEstSeconds(maxAttempts / keysPerSec); s.endless && maxEst != est {
+		longest = maxEst
 	}
 	s.mu.Lock()
 	s.estimate = est
+	s.longest = longest
 	s.mu.Unlock()
 }
 

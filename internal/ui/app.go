@@ -41,8 +41,9 @@ type state struct {
 	result        string
 	results       []generator.Result // all found results (endless mode)
 	lastResult    *generator.Result
-	endless       bool // keep searching after first match
-	saved         bool // true after results have been saved
+	endless      bool // keep searching after first match
+	soundEnabled bool // play notification sound when a match is found
+	saved        bool // true after results have been saved
 	cancel        context.CancelFunc
 	gen           *generator.Generator
 
@@ -85,6 +86,7 @@ func Run(w *app.Window) error {
 	c.scrollList.Axis = layout.Vertical
 	c.prefixEditor.SingleLine = true
 	c.coreSlider.Value = 1.0 // Start at max cores
+	c.soundToggle.Value = true
 
 	initNetwork := address.ParseNetwork(cfg.Network)
 	var initScheme address.Scheme
@@ -96,12 +98,13 @@ func Run(w *app.Window) error {
 	}
 
 	s := &state{
-		cores:    maxCores,
-		network:  initNetwork,
-		scheme:   initScheme,
-		status:   "Idle",
-		estimate: "Awaiting input...",
-		speeds:   map[string]float64{},
+		cores:        maxCores,
+		network:      initNetwork,
+		scheme:       initScheme,
+		soundEnabled: true,
+		status:       "Idle",
+		estimate:     "Awaiting input...",
+		speeds:       map[string]float64{},
 	}
 	for k, v := range cfg.Speeds {
 		s.speeds[k] = v
@@ -343,6 +346,11 @@ func Run(w *app.Window) error {
 				s.endless = c.endlessToggle.Value
 			}
 
+			// Sync sound toggle
+			if !s.running && c.soundToggle.Value != s.soundEnabled {
+				s.soundEnabled = c.soundToggle.Value
+			}
+
 			newPrefix := strings.ToLower(c.prefixEditor.Text())
 			if newPrefix != s.prefix {
 				s.prefix = newPrefix
@@ -494,6 +502,7 @@ func (s *state) start(w *app.Window) {
 	}
 	gen := generator.New(s.scheme, s.prefixes, s.cores, s.useGPU, gpuDeviceIndex)
 	speedKey := s.speedKey()
+	soundEnabled := s.soundEnabled
 	ctx, cancel := context.WithCancel(context.Background())
 
 	s.mu.Lock()
@@ -524,6 +533,7 @@ func (s *state) start(w *app.Window) {
 
 	go func() {
 		const maxResults = 100
+		var lastSound time.Time
 		for result := range resultCh {
 			s.mu.Lock()
 			s.results = append(s.results, result)
@@ -543,6 +553,10 @@ func (s *state) start(w *app.Window) {
 				}
 			}
 			s.mu.Unlock()
+			if soundEnabled && time.Since(lastSound) >= 2*time.Second {
+				lastSound = time.Now()
+				go playMatchSound()
+			}
 			if !endless || hitLimit {
 				cancel()
 				s.updateEstimate()

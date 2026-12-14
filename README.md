@@ -16,7 +16,7 @@ Instead of accepting a randomly generated address, search for one that starts wi
 - **GPU acceleration** — Metal (macOS), OpenCL (Windows/Linux) for massively parallel I2P key searching
 - **Parallel CPU generation** — uses all available CPU cores (~22M keys/sec per core for I2P, ~8M for Tor on an Apple M4)
 - **Real-time progress** — live speed, checked count, and estimated time to find a match
-- **Command line** — run a search without the window, for servers and scripts
+- **Headless CLI** — run a search from a terminal without the window, for servers and scripts (see [Headless CLI](#headless-cli))
 - **Auto-update** — checks for new releases on GitHub and updates in-place
 - **Code signed** — all platform binaries are signed and verifiable
 - **Dark mode UI** — clean, modern interface built with [Gio](https://gioui.org)
@@ -52,34 +52,6 @@ The exported `.dat` file contains your I2P destination and private keys. Keep it
 ### Tor v3
 
 Keys are saved as a hidden service directory (`hs_ed25519_secret_key`, `hs_ed25519_public_key`, `hostname`) compatible with Tor's `HiddenServiceDir`.
-
-### Command line
-
-Given options, the same program searches from the terminal and does not open its window:
-
-```bash
-# First match of either prefix, keys saved in the current directory
-vanitygenerator -prefix storm,cloud
-
-# Tor, on 4 cores, until interrupted, keys saved in ./keys
-vanitygenerator -network torv3 -prefix storm -cores 4 -endless -out keys
-```
-
-| Option | Meaning |
-|--------|---------|
-| `-prefix` | Prefix to search for; several can be given, separated by commas or spaces |
-| `-network` | `i2p` (default) or `torv3` |
-| `-cores` | Number of CPU cores to use (default: all); `0` searches on the GPU alone |
-| `-gpu` | Use the GPU for I2P searches if there is one (default on; `-gpu=false` turns it off) |
-| `-gpu-device` | Index of the GPU to use, as `-list-gpus` shows it (default: the first one) |
-| `-list-gpus` | List the usable GPUs and exit |
-| `-endless` | Keep searching after the first match, until interrupted with Ctrl-C |
-| `-out` | Directory to save the keys in (default: the current directory) |
-| `-version` | Print the version and exit |
-
-Each match is printed on its own line as the address, a tab, and the path its keys were saved to, in the same formats as the app saves them. Progress and messages go to the standard error stream, so the output can be piped. The exit code is 0 after a match, 1 if the search was stopped before one, and 2 for a mistake in the options.
-
-On macOS the program is inside the app: `"/Applications/Vanity Domain Generator.app/Contents/MacOS/vanitygenerator"`. On Windows the shell does not wait for the app to finish unless it is started with `start /wait vanitygenerator.exe -prefix storm`. On Linux no display is needed, but the graphics libraries the app is linked with must be installed.
 
 ### How long will it take?
 
@@ -123,6 +95,91 @@ The GPU switch only appears for I2P, and only when a compute device is detected 
   - **Intel**: `intel-opencl-icd`
 
   Verify detection with `clinfo` (`sudo apt install clinfo`) — if `clinfo` shows no GPU, the app won't either. Launching the app from a terminal prints `[gpu]` diagnostic lines explaining what was (or wasn't) detected.
+
+## Headless CLI
+
+The same program also runs from a terminal without opening its window, for servers, SSH sessions and scripts. It does so whenever it is started with one of the options below.
+
+### 1. Find the program
+
+- **Linux** — the downloaded file is the program. Make it executable once:
+  ```bash
+  chmod +x vanitygenerator_linux_signed
+  ./vanitygenerator_linux_signed -version
+  ```
+  No display is needed, but the graphics libraries the app is linked with must be installed. `ldd ./vanitygenerator_linux_signed | grep "not found"` lists any that are missing.
+- **macOS** — the program is inside the app:
+  ```bash
+  "/Applications/Vanity Domain Generator.app/Contents/MacOS/vanitygenerator" -version
+  ```
+- **Windows** — run the `.exe` from Command Prompt with `start /wait`, so that the prompt waits for the search to finish:
+  ```bat
+  start /wait vanitygenerator_windows_signed.exe -prefix storm
+  ```
+
+The examples below call it `vanitygenerator`.
+
+### 2. Run a search
+
+```bash
+# I2P address starting with "storm", using every CPU core and the GPU
+vanitygenerator -prefix storm
+
+# Whichever of several prefixes turns up first
+vanitygenerator -prefix storm,cloud,rain
+
+# Tor v3 address on 4 cores, keys saved in ./keys
+vanitygenerator -network torv3 -prefix storm -cores 4 -out keys
+
+# Keep collecting matches until stopped with Ctrl-C
+vanitygenerator -prefix storm -endless -out keys
+
+# GPU only, leaving the CPU free
+vanitygenerator -prefix storm -cores 0
+```
+
+The search stops at the first match unless `-endless` is given. Ctrl-C stops it at any time; keys found up to then are already saved.
+
+### 3. Collect the keys
+
+Every match is saved as soon as it is found, in the directory given with `-out` (the current directory if there is none), and printed as one line with the address, a tab, and the path of its keys:
+
+```
+stormq5w…7ltb2u4ohsxy6bq.b32.i2p	keys/stormq5w…7ltb2u4ohsxy6bq.b32.i2p.dat
+```
+
+The keys are in the same formats the app saves: a `.dat` file for I2P and a hidden service directory for Tor (see [I2P](#i2p) and [Tor v3](#tor-v3) above). Keep them safe — anyone with these files can operate the corresponding hidden service.
+
+### Options
+
+| Option | Meaning |
+|--------|---------|
+| `-prefix` | Prefix to search for; several can be given, separated by commas or spaces |
+| `-network` | `i2p` (default) or `torv3` |
+| `-cores` | Number of CPU cores to use (default: all); `0` searches on the GPU alone |
+| `-gpu` | Use the GPU for I2P searches if there is one (default on; `-gpu=false` turns it off) |
+| `-gpu-device` | Index of the GPU to use, as `-list-gpus` shows it (default: the first one) |
+| `-list-gpus` | List the usable GPUs and exit |
+| `-endless` | Keep searching after the first match, until interrupted |
+| `-out` | Directory to save the keys in (default: the current directory) |
+| `-version` | Print the version and exit |
+| `-h` | Show the options |
+
+### Scripts and long searches
+
+Only matches are written to standard output; progress and messages go to standard error. The exit code is 0 after a match, 1 if the search was stopped before one, and 2 for a mistake in the options.
+
+```bash
+# Use the address in a script
+addr=$(vanitygenerator -prefix storm -out keys | cut -f1)
+
+# Leave a long search running on a server after logging out
+nohup vanitygenerator -prefix stormycloud -out keys > found.txt 2> search.log &
+tail -f search.log    # speed and progress, one line every 30 seconds
+cat found.txt         # the address and key path, once found
+```
+
+On a Linux server, `vanitygenerator -list-gpus` shows whether a GPU can be used; if it lists none, see [GPU requirements](#gpu-requirements).
 
 ## Build from Source
 

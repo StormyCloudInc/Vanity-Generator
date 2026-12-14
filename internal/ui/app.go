@@ -38,11 +38,13 @@ type state struct {
 	elapsed       string
 	checked       string
 	estimate      string
+	longest       string // estimate for the longest prefix alone, set for an endless search
 	result        string
 	results       []generator.Result // all found results (endless mode)
 	lastResult    *generator.Result
-	endless       bool // keep searching after first match
-	saved         bool // true after results have been saved
+	endless      bool // keep searching after first match
+	soundEnabled bool // play notification sound when a match is found
+	saved        bool // true after results have been saved
 	cancel        context.CancelFunc
 	gen           *generator.Generator
 
@@ -85,6 +87,7 @@ func Run(w *app.Window) error {
 	c.scrollList.Axis = layout.Vertical
 	c.prefixEditor.SingleLine = true
 	c.coreSlider.Value = 1.0 // Start at max cores
+	c.soundToggle.Value = true
 
 	initNetwork := address.ParseNetwork(cfg.Network)
 	var initScheme address.Scheme
@@ -96,12 +99,13 @@ func Run(w *app.Window) error {
 	}
 
 	s := &state{
-		cores:    maxCores,
-		network:  initNetwork,
-		scheme:   initScheme,
-		status:   "Idle",
-		estimate: "Awaiting input...",
-		speeds:   map[string]float64{},
+		cores:        maxCores,
+		network:      initNetwork,
+		scheme:       initScheme,
+		soundEnabled: true,
+		status:       "Idle",
+		estimate:     "Awaiting input...",
+		speeds:       map[string]float64{},
 	}
 	for k, v := range cfg.Speeds {
 		s.speeds[k] = v
@@ -341,20 +345,18 @@ func Run(w *app.Window) error {
 			// Sync endless toggle
 			if !s.running && c.endlessToggle.Value != s.endless {
 				s.endless = c.endlessToggle.Value
+				s.updateEstimate()
+			}
+
+			// Sync sound toggle
+			if !s.running && c.soundToggle.Value != s.soundEnabled {
+				s.soundEnabled = c.soundToggle.Value
 			}
 
 			newPrefix := strings.ToLower(c.prefixEditor.Text())
 			if newPrefix != s.prefix {
 				s.prefix = newPrefix
-				// Parse comma-separated prefixes
-				var parsed []string
-				for _, p := range strings.Split(newPrefix, ",") {
-					p = strings.TrimSpace(p)
-					if p != "" {
-						parsed = append(parsed, p)
-					}
-				}
-				s.prefixes = parsed
+				s.prefixes = parsePatterns(newPrefix)
 				s.updateEstimate()
 			}
 
@@ -403,23 +405,97 @@ func Run(w *app.Window) error {
 
 // --- State methods ---
 
-func (s *state) updateEstimate() {
-	// Find shortest valid prefix for estimate
-	shortestLen := 0
+// parsePatterns splits raw input on commas, semicolons, or whitespace and deduplicates.
+func parsePatterns(raw string) []string {
+	fields := strings.FieldsFunc(strings.ToLower(raw), func(r rune) bool {
+		return r == ',' || r == ';' || r == ' ' || r == '\t' || r == '\n' || r == '\r'
+	})
+	seen := make(map[string]struct{}, len(fields))
+	out := make([]string, 0, len(fields))
+	for _, p := range fields {
+		if _, dup := seen[p]; dup {
+			continue
+		}
+		seen[p] = struct{}{}
+		out = append(out, p)
+	}
+	return out
+}
+
+// combinedAttempts returns the expected number of attempts to match ANY of the
+// configured valid prefixes, accounting for their combined hit probability and
+// excluding prefixes already covered by a shorter configured prefix.
+func (s *state) combinedAttempts() float64 {
+	var valid []string
 	for _, p := range s.prefixes {
 		if s.scheme.ValidatePrefix(p) == nil {
-			if shortestLen == 0 || len(p) < shortestLen {
-				shortestLen = len(p)
-			}
+			valid = append(valid, p)
 		}
 	}
-	if shortestLen == 0 {
+	totalProb := 0.0
+	for _, p := range valid {
+		covered := false
+		for _, other := range valid {
+			if len(other) < len(p) && strings.HasPrefix(p, other) {
+				covered = true
+				break
+			}
+		}
+		if covered {
+			continue
+		}
+		a := s.scheme.EstimateAttempts(len(p))
+		if a > 0 {
+			totalProb += 1.0 / a
+		}
+	}
+	if totalProb <= 0 {
+		return 0
+	}
+	attempts := 1.0 / totalProb
+	if attempts < 1 {
+		return 1
+	}
+	return attempts
+}
+
+func formatEstSeconds(seconds float64) string {
+	if seconds < 1 {
+		return "< 1s"
+	}
+	// Format >= 1 year directly in years to avoid overflowing time.Duration (~292 years).
+	const secondsPerYear = 365.25 * 86400
+	if seconds >= secondsPerYear {
+		years := seconds / secondsPerYear
+		if years >= 1e6 {
+			return fmt.Sprintf("~%.1e yrs", years)
+		}
+		if years >= 1000 {
+			return fmt.Sprintf("~%s yrs", formatNumber(years))
+		}
+		return fmt.Sprintf("~%.1f yrs", years)
+	}
+	return "~" + formatDuration(time.Duration(seconds*float64(time.Second)))
+}
+
+func (s *state) updateEstimate() {
+	anyAttempts := s.combinedAttempts()
+	if anyAttempts == 0 {
 		s.mu.Lock()
 		s.estimate = "Awaiting input..."
+		s.longest = ""
 		s.mu.Unlock()
 		return
 	}
-	attempts := s.scheme.EstimateAttempts(shortestLen)
+
+	maxAttempts := 0.0
+	for _, p := range s.prefixes {
+		if s.scheme.ValidatePrefix(p) == nil {
+			if a := s.scheme.EstimateAttempts(len(p)); a > maxAttempts {
+				maxAttempts = a
+			}
+		}
+	}
 
 	// Prefer the speed this machine actually reached with the same setup
 	s.mu.Lock()
@@ -429,13 +505,16 @@ func (s *state) updateEstimate() {
 		keysPerSec = s.defaultSpeed()
 	}
 
-	seconds := attempts / keysPerSec
-	s.mu.Lock()
-	if seconds < 1 {
-		s.estimate = "< 1 second"
-	} else {
-		s.estimate = "~" + formatDuration(time.Duration(seconds*float64(time.Second)))
+	// A search stops at its first match, so that is the wait to show. An
+	// endless search goes on, and the longest prefix is the last to turn up.
+	est := formatEstSeconds(anyAttempts / keysPerSec)
+	longest := ""
+	if maxEst := formatEstSeconds(maxAttempts / keysPerSec); s.endless && maxEst != est {
+		longest = maxEst
 	}
+	s.mu.Lock()
+	s.estimate = est
+	s.longest = longest
 	s.mu.Unlock()
 }
 
@@ -494,6 +573,7 @@ func (s *state) start(w *app.Window) {
 	}
 	gen := generator.New(s.scheme, s.prefixes, s.cores, s.useGPU, gpuDeviceIndex)
 	speedKey := s.speedKey()
+	soundEnabled := s.soundEnabled
 	ctx, cancel := context.WithCancel(context.Background())
 
 	s.mu.Lock()
@@ -524,6 +604,7 @@ func (s *state) start(w *app.Window) {
 
 	go func() {
 		const maxResults = 100
+		var lastSound time.Time
 		for result := range resultCh {
 			s.mu.Lock()
 			s.results = append(s.results, result)
@@ -543,6 +624,10 @@ func (s *state) start(w *app.Window) {
 				}
 			}
 			s.mu.Unlock()
+			if soundEnabled && time.Since(lastSound) >= 2*time.Second {
+				lastSound = time.Now()
+				go playMatchSound()
+			}
 			if !endless || hitLimit {
 				cancel()
 				s.updateEstimate()

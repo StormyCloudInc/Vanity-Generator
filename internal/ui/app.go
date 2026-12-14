@@ -86,30 +86,16 @@ func Run(w *app.Window) error {
 	c := &controls{maxCores: maxCores}
 	c.scrollList.Axis = layout.Vertical
 	c.prefixEditor.SingleLine = true
-	initCores := maxCores
-	if cfg.Cores >= 1 && cfg.Cores <= maxCores {
-		initCores = cfg.Cores
-	}
-	if maxCores > 1 {
-		c.coreSlider.Value = float32(initCores-1) / float32(maxCores-1)
-	} else {
-		c.coreSlider.Value = 1.0
-	}
 
-	initGPU := true
-	if cfg.GPUEnabled != nil {
-		initGPU = *cfg.GPUEnabled
-	}
-	initEndless := false
-	if cfg.Endless != nil {
-		initEndless = *cfg.Endless
-	}
-	c.endlessToggle.Value = initEndless
-	c.soundToggle.Value = true
+	// Start with the settings of the last run
+	last := loadSettings(cfg, maxCores)
+	c.coreSlider.Value = coresSlider(last.cores, maxCores)
+	c.gpuToggle.Value = last.useGPU
+	c.endlessToggle.Value = last.endless
+	c.soundToggle.Value = last.sound
 
-	initNetwork := address.ParseNetwork(cfg.Network)
 	var initScheme address.Scheme
-	switch initNetwork {
+	switch last.network {
 	case address.NetworkTorV3:
 		initScheme = address.TorV3Scheme{}
 	default:
@@ -117,31 +103,17 @@ func Run(w *app.Window) error {
 	}
 
 	s := &state{
-		cores:        initCores,
-		network:      initNetwork,
+		cores:        last.cores,
+		network:      last.network,
 		scheme:       initScheme,
-		useGPU:       initGPU,
-		endless:      initEndless,
-		soundEnabled: true,
+		endless:      last.endless,
+		soundEnabled: last.sound,
 		status:       "Idle",
 		estimate:     "Awaiting input...",
 		speeds:       map[string]float64{},
 	}
 	for k, v := range cfg.Speeds {
 		s.speeds[k] = v
-	}
-	if cfg.Prefix != "" {
-		c.prefixEditor.SetText(cfg.Prefix)
-		s.prefix = strings.ToLower(cfg.Prefix)
-		var parsed []string
-		for _, p := range strings.Split(s.prefix, ",") {
-			p = strings.TrimSpace(p)
-			if p != "" {
-				parsed = append(parsed, p)
-			}
-		}
-		s.prefixes = parsed
-		s.updateEstimate()
 	}
 
 	// Detect GPU devices in background to avoid blocking UI startup
@@ -150,9 +122,8 @@ func Run(w *app.Window) error {
 			s.mu.Lock()
 			s.gpuAvailable = true
 			s.gpuDevices = devices
-			useGPU := s.useGPU
+			s.useGPU = last.useGPU
 			s.mu.Unlock()
-			c.gpuToggle.Value = useGPU
 			w.Invalidate()
 		}
 	}()
@@ -187,6 +158,21 @@ func Run(w *app.Window) error {
 
 	var ops op.Ops
 	var winW, winH int // last window size in dp, persisted on close
+
+	// saveConfig writes the config with the settings as they are now
+	saveConfig := func() {
+		if winW >= 300 && winH >= 300 {
+			cfg.WindowWidth = winW
+			cfg.WindowHeight = winH
+		}
+		s.settings(last).store(cfg, maxCores)
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		cfg.Speeds = s.speeds
+		config.Save(cfg)
+	}
+	stored := last // the settings in the config file
+
 	for {
 		switch e := w.Event().(type) {
 		case app.DestroyEvent:
@@ -195,21 +181,7 @@ func Run(w *app.Window) error {
 			if s.hasUnsavedResults() {
 				s.save()
 			}
-			if winW >= 300 && winH >= 300 {
-				cfg.WindowWidth = winW
-				cfg.WindowHeight = winH
-			}
-			s.mu.Lock()
-			cfg.Speeds = s.speeds
-			cfg.Network = s.network.String()
-			cfg.Prefix = s.prefix
-			cfg.Cores = s.cores
-			gpuOn := s.useGPU
-			endless := s.endless
-			cfg.GPUEnabled = &gpuOn
-			cfg.Endless = &endless
-			config.Save(cfg)
-			s.mu.Unlock()
+			saveConfig()
 			return e.Err
 		case app.FrameEvent:
 			winW = int(e.Metric.PxToDp(e.Size.X) + 0.5)
@@ -231,10 +203,8 @@ func Run(w *app.Window) error {
 				s.updateAvailable = false
 				s.mu.Unlock()
 				if tag != "" {
-					// Mutate the loaded config so other preferences survive
 					cfg.SkippedVersion = tag
-					cfgCopy := *cfg
-					go config.Save(&cfgCopy)
+					saveConfig()
 				}
 			}
 
@@ -247,6 +217,7 @@ func Run(w *app.Window) error {
 				s.mu.Unlock()
 
 				if done {
+					saveConfig() // Restart exits without closing the window
 					updater.Restart()
 				} else if !downloading && rel != nil {
 					s.mu.Lock()
@@ -363,14 +334,7 @@ func Run(w *app.Window) error {
 
 			// Sync slider to core count
 			if !s.running {
-				newCores := int(c.coreSlider.Value*float32(maxCores-1)+0.5) + 1
-				if newCores < 1 {
-					newCores = 1
-				}
-				if newCores > maxCores {
-					newCores = maxCores
-				}
-				if newCores != s.cores {
+				if newCores := sliderCores(c.coreSlider.Value, maxCores); newCores != s.cores {
 					s.cores = newCores
 					s.updateEstimate()
 				}
@@ -391,6 +355,14 @@ func Run(w *app.Window) error {
 			// Sync sound toggle
 			if !s.running && c.soundToggle.Value != s.soundEnabled {
 				s.soundEnabled = c.soundToggle.Value
+			}
+
+			// Store the settings as soon as one changes. Waiting for the window
+			// to close would lose them: Quit on macOS ends the program without
+			// a DestroyEvent.
+			if now := s.settings(last); now != stored {
+				stored = now
+				saveConfig()
 			}
 
 			newPrefix := strings.ToLower(c.prefixEditor.Text())
@@ -731,6 +703,21 @@ func (s *state) save() {
 		s.saved = true
 	}
 	s.mu.Unlock()
+}
+
+// sliderCores is the number of cores the core slider selects at a position
+// from 0 to 1.
+func sliderCores(value float32, maxCores int) int {
+	cores := int(value*float32(maxCores-1)+0.5) + 1
+	return min(max(cores, 1), maxCores)
+}
+
+// coresSlider is the slider position that selects the given number of cores.
+func coresSlider(cores, maxCores int) float32 {
+	if maxCores <= 1 {
+		return 1
+	}
+	return float32(cores-1) / float32(maxCores-1)
 }
 
 func (s *state) hasUnsavedResults() bool {

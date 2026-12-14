@@ -6,6 +6,7 @@ import (
 	"gioui.org/app"
 	"gioui.org/unit"
 
+	"github.com/go-i2p/i2p-vanitygen/internal/cli"
 	"github.com/go-i2p/i2p-vanitygen/internal/config"
 	"github.com/go-i2p/i2p-vanitygen/internal/gpu"
 	"github.com/go-i2p/i2p-vanitygen/internal/ui"
@@ -17,6 +18,11 @@ func main() {
 	// exit. Isolates driver compiler crashes from the main app.
 	if idx, ok := os.LookupEnv(gpu.ProbeEnv); ok {
 		os.Exit(gpu.ProbeMain(idx))
+	}
+
+	// Command-line options run the search without the window
+	if cli.Wanted(os.Args[1:]) {
+		os.Exit(cli.Main(os.Args[1:]))
 	}
 
 	updater.Cleanup()

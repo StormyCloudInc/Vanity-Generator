@@ -356,7 +356,7 @@ func Run(w *app.Window) error {
 			newPrefix := strings.ToLower(c.prefixEditor.Text())
 			if newPrefix != s.prefix {
 				s.prefix = newPrefix
-				s.prefixes = parsePatterns(newPrefix)
+				s.prefixes = address.ParsePrefixes(newPrefix)
 				s.updateEstimate()
 			}
 
@@ -404,23 +404,6 @@ func Run(w *app.Window) error {
 }
 
 // --- State methods ---
-
-// parsePatterns splits raw input on commas, semicolons, or whitespace and deduplicates.
-func parsePatterns(raw string) []string {
-	fields := strings.FieldsFunc(strings.ToLower(raw), func(r rune) bool {
-		return r == ',' || r == ';' || r == ' ' || r == '\t' || r == '\n' || r == '\r'
-	})
-	seen := make(map[string]struct{}, len(fields))
-	out := make([]string, 0, len(fields))
-	for _, p := range fields {
-		if _, dup := seen[p]; dup {
-			continue
-		}
-		seen[p] = struct{}{}
-		out = append(out, p)
-	}
-	return out
-}
 
 // combinedAttempts returns the expected number of attempts to match ANY of the
 // configured valid prefixes, accounting for their combined hit probability and

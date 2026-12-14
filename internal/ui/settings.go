@@ -12,6 +12,7 @@ type settings struct {
 	useGPU  bool
 	endless bool
 	sound   bool
+	keysDir string // folder keys are saved in; "" means the default one
 }
 
 // loadSettings reads the remembered choices from the config. Anything that is
@@ -23,6 +24,7 @@ func loadSettings(cfg *config.Config, maxCores int) settings {
 		useGPU:  cfg.GPUEnabled == nil || *cfg.GPUEnabled,
 		endless: cfg.Endless,
 		sound:   cfg.Sound == nil || *cfg.Sound,
+		keysDir: cfg.KeysDir,
 	}
 	if cfg.Cores >= 1 && cfg.Cores < maxCores {
 		set.cores = cfg.Cores
@@ -40,6 +42,7 @@ func (set settings) store(cfg *config.Config, maxCores int) {
 	cfg.GPUEnabled = &set.useGPU
 	cfg.Endless = set.endless
 	cfg.Sound = &set.sound
+	cfg.KeysDir = set.keysDir
 }
 
 // settings returns the choices as they are now. last is what the window
@@ -54,6 +57,7 @@ func (s *state) settings(last settings) settings {
 		useGPU:  s.useGPU,
 		endless: s.endless,
 		sound:   s.soundEnabled,
+		keysDir: s.keysDir,
 	}
 	if !s.gpuAvailable {
 		set.useGPU = last.useGPU

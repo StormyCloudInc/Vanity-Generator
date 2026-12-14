@@ -20,6 +20,7 @@ type Config struct {
 	Cores          int    `json:"cores,omitempty"` // CPU cores to search with; 0 means all of them
 	Endless        bool   `json:"endless,omitempty"`
 	Sound          *bool  `json:"sound,omitempty"`
+	KeysDir        string `json:"keys_dir,omitempty"`      // folder keys are saved in; "" means the default one
 	WindowWidth    int    `json:"window_width,omitempty"`  // in dp
 	WindowHeight   int    `json:"window_height,omitempty"` // in dp
 

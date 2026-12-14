@@ -45,6 +45,19 @@ All binaries are code signed:
 5. Click **Start search**
 6. When a match is found, click **Save keys** to export the private keys
 
+### Where keys are saved
+
+Keys go to the folder shown under **Save keys to** in the **⋯** menu. Click it to choose another folder; **Open keys folder** shows the current one in your file manager.
+
+Until you choose one, the folder is:
+
+| Platform | Folder |
+|---|---|
+| Windows, Linux | The folder the program is in |
+| macOS | `Vanity Keys` in your home folder |
+
+On Linux, choosing a folder needs `zenity` or `kdialog` installed.
+
 ### I2P
 
 The exported `.dat` file contains your I2P destination and private keys. Keep it safe — anyone with this file can operate the corresponding hidden service.
@@ -241,6 +254,7 @@ The app remembers its settings and saves them as soon as you change one:
 - **CPU cores** — how many cores to search with
 - **GPU** — whether GPU acceleration is on
 - **Keep searching after a match** and **Play sound on match**
+- **Keys folder** — where **Save keys** puts the keys (see [Where keys are saved](#where-keys-are-saved))
 - **Window size**
 - **Update preferences** — skipped version tracking for the auto-updater
 

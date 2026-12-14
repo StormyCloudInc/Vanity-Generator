@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"gioui.org/app"
@@ -55,6 +56,10 @@ type state struct {
 	// Network
 	network address.Network
 	scheme  address.Scheme
+
+	// Folder keys are saved in; "" means the default one (see defaultKeysDir)
+	keysDir        string
+	choosingFolder atomic.Bool // the dialog to choose it is open
 
 	// GPU
 	gpuAvailable bool
@@ -108,6 +113,7 @@ func Run(w *app.Window) error {
 		scheme:       initScheme,
 		endless:      last.endless,
 		soundEnabled: last.sound,
+		keysDir:      last.keysDir,
 		status:       "Idle",
 		estimate:     "Awaiting input...",
 		speeds:       map[string]float64{},
@@ -392,6 +398,15 @@ func Run(w *app.Window) error {
 					openURL("https://stormycloud.org/donate")
 					c.menuOpen = false
 				}
+				if c.menuKeysDirBtn.Clicked(gtx) {
+					// The dialog blocks until it is closed, so keep it off this loop
+					go s.chooseKeysFolder(w)
+					c.menuOpen = false
+				}
+				if c.menuOpenKeysBtn.Clicked(gtx) {
+					s.openKeysFolder()
+					c.menuOpen = false
+				}
 			}
 
 			if c.copyBtn.Clicked(gtx) {
@@ -658,15 +673,16 @@ func (s *state) save() {
 		return
 	}
 
-	// Save next to the executable, not the working directory
-	exePath, err := os.Executable()
+	dir, err := s.keysFolder()
+	if err == nil {
+		err = os.MkdirAll(dir, 0700)
+	}
 	if err != nil {
 		s.mu.Lock()
 		s.status = "Save error: " + err.Error()
 		s.mu.Unlock()
 		return
 	}
-	exeDir := filepath.Dir(exePath)
 
 	saved := 0
 	var lastErr string
@@ -675,13 +691,13 @@ func (s *state) save() {
 
 		switch network {
 		case address.NetworkTorV3:
-			savePath := filepath.Join(exeDir, addr)
+			savePath := filepath.Join(dir, addr)
 			if err := r.Candidate.SaveKeys(savePath); err != nil {
 				lastErr = err.Error()
 				continue
 			}
 		default:
-			savePath := filepath.Join(exeDir, addr+".dat")
+			savePath := filepath.Join(dir, addr+".dat")
 			if err := r.Candidate.SaveKeys(savePath); err != nil {
 				lastErr = err.Error()
 				continue
@@ -694,12 +710,12 @@ func (s *state) save() {
 	if lastErr != "" && saved == 0 {
 		s.status = "Save error: " + lastErr
 	} else if lastErr != "" {
-		s.status = fmt.Sprintf("%d of %d keys saved to %s (some failed)", saved, len(results), exeDir)
+		s.status = fmt.Sprintf("%d of %d keys saved to %s (some failed)", saved, len(results), displayPath(dir))
 	} else if saved == 1 {
-		s.status = "Keys saved to " + exeDir
+		s.status = "Keys saved to " + displayPath(dir)
 		s.saved = true
 	} else {
-		s.status = fmt.Sprintf("%d keys saved to %s", saved, exeDir)
+		s.status = fmt.Sprintf("%d keys saved to %s", saved, displayPath(dir))
 		s.saved = true
 	}
 	s.mu.Unlock()

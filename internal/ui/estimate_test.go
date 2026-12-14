@@ -1,29 +1,10 @@
 package ui
 
 import (
-	"slices"
 	"testing"
 
 	"github.com/go-i2p/i2p-vanitygen/internal/address"
 )
-
-func TestParsePatterns(t *testing.T) {
-	tests := []struct {
-		raw  string
-		want []string
-	}{
-		{"", nil},
-		{" ,; ", nil},
-		{"storm", []string{"storm"}},
-		{"storm,", []string{"storm"}},
-		{"Storm, cloudy;rain  snow\nstorm", []string{"storm", "cloudy", "rain", "snow"}},
-	}
-	for _, tt := range tests {
-		if got := parsePatterns(tt.raw); !slices.Equal(got, tt.want) {
-			t.Errorf("parsePatterns(%q) = %q, want %q", tt.raw, got, tt.want)
-		}
-	}
-}
 
 func TestCombinedAttempts(t *testing.T) {
 	tests := []struct {

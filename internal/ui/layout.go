@@ -58,12 +58,14 @@ type controls struct {
 	savePromptDiscard widget.Clickable
 
 	// Header menu
-	menuOpen       bool
-	menuBtn        widget.Clickable
-	menuScrim      widget.Clickable
-	menuReleaseBtn widget.Clickable
-	menuSiteBtn    widget.Clickable
-	menuDonateBtn  widget.Clickable
+	menuOpen        bool
+	menuBtn         widget.Clickable
+	menuScrim       widget.Clickable
+	menuReleaseBtn  widget.Clickable
+	menuSiteBtn     widget.Clickable
+	menuDonateBtn   widget.Clickable
+	menuKeysDirBtn  widget.Clickable
+	menuOpenKeysBtn widget.Clickable
 }
 
 // view is a snapshot of the state fields that background goroutines write.
@@ -106,7 +108,7 @@ func layoutFrame(gtx layout.Context, th *material.Theme, s *state, c *controls) 
 	layoutApp(gtx, th, s, c)
 
 	if c.menuOpen {
-		layoutMenu(gtx, th, c)
+		layoutMenu(gtx, th, c, s.keysFolderName())
 	}
 
 	s.mu.Lock()
@@ -238,7 +240,8 @@ func layoutMenuBtn(gtx layout.Context, c *controls) layout.Dimensions {
 }
 
 // layoutMenu draws the header menu popover over a scrim that closes it.
-func layoutMenu(gtx layout.Context, th *material.Theme, c *controls) {
+// keysFolder is the name of the folder keys are saved in.
+func layoutMenu(gtx layout.Context, th *material.Theme, c *controls, keysFolder string) {
 	c.menuScrim.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 		sz := gtx.Constraints.Max
 		paint.FillShape(gtx.Ops, color.NRGBA{A: 0x66}, clip.Rect{Max: sz}.Op())
@@ -253,6 +256,19 @@ func layoutMenu(gtx layout.Context, th *material.Theme, c *controls) {
 
 	panel(gtx, 12, colorRaised, colorRaisedBdr, layout.UniformInset(unit.Dp(6)), func(gtx layout.Context) layout.Dimensions {
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return menuItem(gtx, th, &c.menuKeysDirBtn, "Save keys to", monoLabel(th, 12, keysFolder, colorLabel, font.Normal).Layout)
+			}),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return menuItem(gtx, th, &c.menuOpenKeysBtn, "Open keys folder", func(gtx layout.Context) layout.Dimensions {
+					return arrowIcon(gtx, 16, colorLabel)
+				})
+			}),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return layout.Inset{Top: unit.Dp(6), Bottom: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					return hairline(gtx, colorRaisedBdr)
+				})
+			}),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return menuItem(gtx, th, &c.menuReleaseBtn, "Release notes", monoLabel(th, 12, version.Version, colorLabel, font.Normal).Layout)
 			}),

@@ -74,6 +74,7 @@ type view struct {
 	elapsed  string
 	checked  string
 	estimate string
+	longest  string
 	results  []generator.Result
 	prefixes []string // prefixes the results were searched with
 	update   *updater.Release
@@ -89,6 +90,7 @@ func (s *state) snapshot() view {
 		elapsed:  s.elapsed,
 		checked:  s.checked,
 		estimate: s.estimate,
+		longest:  s.longest,
 		results:  append([]generator.Result(nil), s.results...),
 		prefixes: s.matchPrefixes,
 	}
@@ -482,6 +484,7 @@ func segmentBtn(gtx layout.Context, th *material.Theme, btn *widget.Clickable, n
 }
 
 func layoutPrefix(gtx layout.Context, th *material.Theme, s *state, c *controls, v view) layout.Dimensions {
+	msg, isErr := prefixHint(s)
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 		layout.Rigid(sectionLabel(th, "PREFIX")),
 		layout.Rigid(vspace(8)),
@@ -491,7 +494,6 @@ func layoutPrefix(gtx layout.Context, th *material.Theme, s *state, c *controls,
 		layout.Rigid(vspace(8)),
 		// Validation error, or what the prefix costs
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			msg, isErr := prefixHint(s)
 			clr := colorLabel
 			if isErr {
 				clr = colorDangerText
@@ -506,6 +508,15 @@ func layoutPrefix(gtx layout.Context, th *material.Theme, s *state, c *controls,
 				}),
 			)
 		}),
+		// An endless search also says how long its longest prefix takes
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			if isErr || v.longest == "" {
+				return layout.Dimensions{}
+			}
+			lbl := monoLabel(th, 12, "longest prefix "+v.longest, colorLabel, font.Normal)
+			lbl.Alignment = text.End
+			return layout.Inset{Top: unit.Dp(4)}.Layout(gtx, lbl.Layout)
+		}),
 	)
 }
 
@@ -517,16 +528,16 @@ func prefixHint(s *state) (msg string, isErr bool) {
 	}
 	switch n := len(s.prefixes); n {
 	case 0:
-		return "Separate several prefixes with commas", false
+		return "Separate multiple prefixes with commas or spaces", false
 	case 1:
 		l := len(s.prefixes[0])
 		unit := "characters"
 		if l == 1 {
 			unit = "character"
 		}
-		return fmt.Sprintf("%d %s · ~%s attempts", l, unit, formatAttempts(s.scheme.EstimateAttempts(l))), false
+		return fmt.Sprintf("%d %s · ~%s attempts", l, unit, formatAttempts(s.combinedAttempts())), false
 	default:
-		return fmt.Sprintf("%d prefixes", n), false
+		return fmt.Sprintf("%d prefixes · ~%s attempts", n, formatAttempts(s.combinedAttempts())), false
 	}
 }
 
@@ -549,7 +560,7 @@ func layoutPrefixField(gtx layout.Context, th *material.Theme, s *state, c *cont
 					if used == 0 {
 						used = len(hint)
 					}
-					if !strings.Contains(typed, ",") {
+					if !strings.ContainsAny(typed, ",; \t\n\r") {
 						cell := monoCellWidth(gtx, th, fnt, size)
 						suffix := s.scheme.Suffix()
 						dots := int(float32(gtx.Constraints.Max.X)/cell) - used - len(suffix)

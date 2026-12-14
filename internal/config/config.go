@@ -17,6 +17,10 @@ type Config struct {
 	SkippedVersion string `json:"skipped_version,omitempty"`
 	GPUEnabled     *bool  `json:"gpu_enabled,omitempty"`
 	Network        string `json:"network,omitempty"`
+	Cores          int    `json:"cores,omitempty"` // CPU cores to search with; 0 means all of them
+	Endless        bool   `json:"endless,omitempty"`
+	Sound          *bool  `json:"sound,omitempty"`
+	KeysDir        string `json:"keys_dir,omitempty"`      // folder keys are saved in; "" means the default one
 	WindowWidth    int    `json:"window_width,omitempty"`  // in dp
 	WindowHeight   int    `json:"window_height,omitempty"` // in dp
 

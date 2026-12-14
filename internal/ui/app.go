@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"gioui.org/app"
@@ -38,13 +39,14 @@ type state struct {
 	elapsed       string
 	checked       string
 	estimate      string
+	longest       string // estimate for the longest prefix alone, set for an endless search
 	result        string
 	results       []generator.Result // all found results (endless mode)
 	lastResult    *generator.Result
-	endless       bool // keep searching after first match
-	saved         bool // true when all current results have been saved
+	endless      bool // keep searching after first match
+	soundEnabled bool // play notification sound when a match is found
+	saved        bool // true after results have been saved
 	cancel        context.CancelFunc
-	resultDone    chan struct{} // closed when the active result consumer exits
 	gen           *generator.Generator
 
 	// Unsaved results warning
@@ -54,6 +56,10 @@ type state struct {
 	// Network
 	network address.Network
 	scheme  address.Scheme
+
+	// Folder keys are saved in; "" means the default one (see defaultKeysDir)
+	keysDir        string
+	choosingFolder atomic.Bool // the dialog to choose it is open
 
 	// GPU
 	gpuAvailable bool
@@ -85,11 +91,16 @@ func Run(w *app.Window) error {
 	c := &controls{maxCores: maxCores}
 	c.scrollList.Axis = layout.Vertical
 	c.prefixEditor.SingleLine = true
-	c.coreSlider.Value = 1.0 // Start at max cores
 
-	initNetwork := address.ParseNetwork(cfg.Network)
+	// Start with the settings of the last run
+	last := loadSettings(cfg, maxCores)
+	c.coreSlider.Value = coresSlider(last.cores, maxCores)
+	c.gpuToggle.Value = last.useGPU
+	c.endlessToggle.Value = last.endless
+	c.soundToggle.Value = last.sound
+
 	var initScheme address.Scheme
-	switch initNetwork {
+	switch last.network {
 	case address.NetworkTorV3:
 		initScheme = address.TorV3Scheme{}
 	default:
@@ -97,12 +108,15 @@ func Run(w *app.Window) error {
 	}
 
 	s := &state{
-		cores:    maxCores,
-		network:  initNetwork,
-		scheme:   initScheme,
-		status:   "Idle",
-		estimate: "Awaiting input...",
-		speeds:   map[string]float64{},
+		cores:        last.cores,
+		network:      last.network,
+		scheme:       initScheme,
+		endless:      last.endless,
+		soundEnabled: last.sound,
+		keysDir:      last.keysDir,
+		status:       "Idle",
+		estimate:     "Awaiting input...",
+		speeds:       map[string]float64{},
 	}
 	for k, v := range cfg.Speeds {
 		s.speeds[k] = v
@@ -114,9 +128,8 @@ func Run(w *app.Window) error {
 			s.mu.Lock()
 			s.gpuAvailable = true
 			s.gpuDevices = devices
-			s.useGPU = true
+			s.useGPU = last.useGPU
 			s.mu.Unlock()
-			c.gpuToggle.Value = true
 			w.Invalidate()
 		}
 	}()
@@ -151,23 +164,30 @@ func Run(w *app.Window) error {
 
 	var ops op.Ops
 	var winW, winH int // last window size in dp, persisted on close
+
+	// saveConfig writes the config with the settings as they are now
+	saveConfig := func() {
+		if winW >= 300 && winH >= 300 {
+			cfg.WindowWidth = winW
+			cfg.WindowHeight = winH
+		}
+		s.settings(last).store(cfg, maxCores)
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		cfg.Speeds = s.speeds
+		config.Save(cfg)
+	}
+	stored := last // the settings in the config file
+
 	for {
 		switch e := w.Event().(type) {
 		case app.DestroyEvent:
 			s.stop()
-			s.waitResults()
 			// Auto-save unsaved results on close
 			if s.hasUnsavedResults() {
 				s.save()
 			}
-			if winW >= 300 && winH >= 300 {
-				cfg.WindowWidth = winW
-				cfg.WindowHeight = winH
-			}
-			s.mu.Lock()
-			cfg.Speeds = s.speeds
-			config.Save(cfg)
-			s.mu.Unlock()
+			saveConfig()
 			return e.Err
 		case app.FrameEvent:
 			winW = int(e.Metric.PxToDp(e.Size.X) + 0.5)
@@ -189,10 +209,8 @@ func Run(w *app.Window) error {
 				s.updateAvailable = false
 				s.mu.Unlock()
 				if tag != "" {
-					// Mutate the loaded config so other preferences survive
 					cfg.SkippedVersion = tag
-					cfgCopy := *cfg
-					go config.Save(&cfgCopy)
+					saveConfig()
 				}
 			}
 
@@ -205,6 +223,7 @@ func Run(w *app.Window) error {
 				s.mu.Unlock()
 
 				if done {
+					saveConfig() // Restart exits without closing the window
 					updater.Restart()
 				} else if !downloading && rel != nil {
 					s.mu.Lock()
@@ -283,11 +302,6 @@ func Run(w *app.Window) error {
 			if c.saveBtn.Clicked(gtx) {
 				s.save()
 			}
-			if c.openExportsBtn.Clicked(gtx) {
-				if dir, err := exportDir(); err == nil {
-					openURL(dir)
-				}
-			}
 
 			// Handle network selector
 			if !s.running {
@@ -326,14 +340,7 @@ func Run(w *app.Window) error {
 
 			// Sync slider to core count
 			if !s.running {
-				newCores := int(c.coreSlider.Value*float32(maxCores-1)+0.5) + 1
-				if newCores < 1 {
-					newCores = 1
-				}
-				if newCores > maxCores {
-					newCores = maxCores
-				}
-				if newCores != s.cores {
+				if newCores := sliderCores(c.coreSlider.Value, maxCores); newCores != s.cores {
 					s.cores = newCores
 					s.updateEstimate()
 				}
@@ -348,20 +355,26 @@ func Run(w *app.Window) error {
 			// Sync endless toggle
 			if !s.running && c.endlessToggle.Value != s.endless {
 				s.endless = c.endlessToggle.Value
+				s.updateEstimate()
+			}
+
+			// Sync sound toggle
+			if !s.running && c.soundToggle.Value != s.soundEnabled {
+				s.soundEnabled = c.soundToggle.Value
+			}
+
+			// Store the settings as soon as one changes. Waiting for the window
+			// to close would lose them: Quit on macOS ends the program without
+			// a DestroyEvent.
+			if now := s.settings(last); now != stored {
+				stored = now
+				saveConfig()
 			}
 
 			newPrefix := strings.ToLower(c.prefixEditor.Text())
 			if newPrefix != s.prefix {
 				s.prefix = newPrefix
-				// Parse comma-separated prefixes
-				var parsed []string
-				for _, p := range strings.Split(newPrefix, ",") {
-					p = strings.TrimSpace(p)
-					if p != "" {
-						parsed = append(parsed, p)
-					}
-				}
-				s.prefixes = parsed
+				s.prefixes = address.ParsePrefixes(newPrefix)
 				s.updateEstimate()
 			}
 
@@ -371,12 +384,6 @@ func Run(w *app.Window) error {
 			}
 			if c.menuOpen {
 				if c.menuScrim.Clicked(gtx) {
-					c.menuOpen = false
-				}
-				if c.menuExportsBtn.Clicked(gtx) {
-					if dir, err := exportDir(); err == nil {
-						openURL(dir)
-					}
 					c.menuOpen = false
 				}
 				if c.menuReleaseBtn.Clicked(gtx) {
@@ -389,6 +396,15 @@ func Run(w *app.Window) error {
 				}
 				if c.menuDonateBtn.Clicked(gtx) {
 					openURL("https://stormycloud.org/donate")
+					c.menuOpen = false
+				}
+				if c.menuKeysDirBtn.Clicked(gtx) {
+					// The dialog blocks until it is closed, so keep it off this loop
+					go s.chooseKeysFolder(w)
+					c.menuOpen = false
+				}
+				if c.menuOpenKeysBtn.Clicked(gtx) {
+					s.openKeysFolder()
 					c.menuOpen = false
 				}
 			}
@@ -416,23 +432,80 @@ func Run(w *app.Window) error {
 
 // --- State methods ---
 
-func (s *state) updateEstimate() {
-	// Find shortest valid prefix for estimate
-	shortestLen := 0
+// combinedAttempts returns the expected number of attempts to match ANY of the
+// configured valid prefixes, accounting for their combined hit probability and
+// excluding prefixes already covered by a shorter configured prefix.
+func (s *state) combinedAttempts() float64 {
+	var valid []string
 	for _, p := range s.prefixes {
 		if s.scheme.ValidatePrefix(p) == nil {
-			if shortestLen == 0 || len(p) < shortestLen {
-				shortestLen = len(p)
-			}
+			valid = append(valid, p)
 		}
 	}
-	if shortestLen == 0 {
+	totalProb := 0.0
+	for _, p := range valid {
+		covered := false
+		for _, other := range valid {
+			if len(other) < len(p) && strings.HasPrefix(p, other) {
+				covered = true
+				break
+			}
+		}
+		if covered {
+			continue
+		}
+		a := s.scheme.EstimateAttempts(len(p))
+		if a > 0 {
+			totalProb += 1.0 / a
+		}
+	}
+	if totalProb <= 0 {
+		return 0
+	}
+	attempts := 1.0 / totalProb
+	if attempts < 1 {
+		return 1
+	}
+	return attempts
+}
+
+func formatEstSeconds(seconds float64) string {
+	if seconds < 1 {
+		return "< 1s"
+	}
+	// Format >= 1 year directly in years to avoid overflowing time.Duration (~292 years).
+	const secondsPerYear = 365.25 * 86400
+	if seconds >= secondsPerYear {
+		years := seconds / secondsPerYear
+		if years >= 1e6 {
+			return fmt.Sprintf("~%.1e yrs", years)
+		}
+		if years >= 1000 {
+			return fmt.Sprintf("~%s yrs", formatNumber(years))
+		}
+		return fmt.Sprintf("~%.1f yrs", years)
+	}
+	return "~" + formatDuration(time.Duration(seconds*float64(time.Second)))
+}
+
+func (s *state) updateEstimate() {
+	anyAttempts := s.combinedAttempts()
+	if anyAttempts == 0 {
 		s.mu.Lock()
 		s.estimate = "Awaiting input..."
+		s.longest = ""
 		s.mu.Unlock()
 		return
 	}
-	attempts := s.scheme.EstimateAttempts(shortestLen)
+
+	maxAttempts := 0.0
+	for _, p := range s.prefixes {
+		if s.scheme.ValidatePrefix(p) == nil {
+			if a := s.scheme.EstimateAttempts(len(p)); a > maxAttempts {
+				maxAttempts = a
+			}
+		}
+	}
 
 	// Prefer the speed this machine actually reached with the same setup
 	s.mu.Lock()
@@ -442,13 +515,16 @@ func (s *state) updateEstimate() {
 		keysPerSec = s.defaultSpeed()
 	}
 
-	seconds := attempts / keysPerSec
-	s.mu.Lock()
-	if seconds < 1 {
-		s.estimate = "< 1 second"
-	} else {
-		s.estimate = "~" + formatDuration(time.Duration(seconds*float64(time.Second)))
+	// A search stops at its first match, so that is the wait to show. An
+	// endless search goes on, and the longest prefix is the last to turn up.
+	est := formatEstSeconds(anyAttempts / keysPerSec)
+	longest := ""
+	if maxEst := formatEstSeconds(maxAttempts / keysPerSec); s.endless && maxEst != est {
+		longest = maxEst
 	}
+	s.mu.Lock()
+	s.estimate = est
+	s.longest = longest
 	s.mu.Unlock()
 }
 
@@ -495,7 +571,7 @@ func (s *state) start(w *app.Window) {
 	s.result = ""
 	s.results = nil
 	s.lastResult = nil
-	s.saved = true // no unsaved results yet
+	s.saved = false
 	s.matchPrefixes = append([]string(nil), s.prefixes...)
 	s.mu.Unlock()
 
@@ -507,15 +583,12 @@ func (s *state) start(w *app.Window) {
 	}
 	gen := generator.New(s.scheme, s.prefixes, s.cores, s.useGPU, gpuDeviceIndex)
 	speedKey := s.speedKey()
-	network := s.network
-	patterns := append([]string(nil), s.prefixes...)
+	soundEnabled := s.soundEnabled
 	ctx, cancel := context.WithCancel(context.Background())
 
-	doneCh := make(chan struct{})
 	s.mu.Lock()
 	s.gen = gen
 	s.cancel = cancel
-	s.resultDone = doneCh
 	s.mu.Unlock()
 
 	resultCh, statsCh := gen.Start(ctx)
@@ -540,96 +613,38 @@ func (s *state) start(w *app.Window) {
 	}()
 
 	go func() {
-		defer close(doneCh)
 		const maxResults = 100
-		cachedExportsDir, cachedExportsErr := exportDir()
-		madeDirs := map[string]bool{}
-		var lastInv time.Time
+		var lastSound time.Time
 		for result := range resultCh {
-			pat := matchedPattern(result.Address, patterns)
-			var saveErr error
-			if cachedExportsErr != nil {
-				saveErr = cachedExportsErr
-			} else {
-				targetDir := cachedExportsDir
-				if pat != "" {
-					targetDir = filepath.Join(cachedExportsDir, pat)
-					if !madeDirs[targetDir] {
-						if err := os.MkdirAll(targetDir, 0700); err != nil {
-							saveErr = err
-						} else {
-							madeDirs[targetDir] = true
-						}
-					}
-				}
-				if saveErr == nil {
-					addr := result.Candidate.FullAddress()
-					if network == address.NetworkTorV3 {
-						saveErr = result.Candidate.SaveKeys(filepath.Join(targetDir, addr))
-					} else {
-						saveErr = result.Candidate.SaveKeys(filepath.Join(targetDir, addr+".dat"))
-					}
-				}
-			}
-
 			s.mu.Lock()
 			s.results = append(s.results, result)
 			s.lastResult = &s.results[len(s.results)-1]
 			s.result = result.Address
-			if saveErr != nil {
-				s.saved = false
-			}
-			allSaved := s.saved
+			s.saved = false
 			count := len(s.results)
 			endless := s.endless
 			hitLimit := endless && count >= maxResults
 			if hitLimit {
-				if allSaved {
-					s.status = fmt.Sprintf("Limit reached — %d matches saved to exports", count)
-				} else if saveErr != nil {
-					s.status = fmt.Sprintf("Limit reached — %d matches found (save error: %s)", count, saveErr)
-				} else {
-					s.status = fmt.Sprintf("Limit reached — %d matches found (some earlier saves failed)", count)
-				}
+				s.status = fmt.Sprintf("Limit reached — %d matches found", count)
 				s.running = false
 			} else {
-				if saveErr != nil {
-					s.status = fmt.Sprintf("Found %d match(es) — save error: %s", count, saveErr)
-				} else if allSaved {
-					if pat != "" {
-						s.status = fmt.Sprintf("Found %d match(es) in %s — saved to exports/%s", count, formatDuration(result.Duration), pat)
-					} else {
-						s.status = fmt.Sprintf("Found %d match(es) in %s — saved to exports", count, formatDuration(result.Duration))
-					}
-				} else {
-					s.status = fmt.Sprintf("Found %d match(es) in %s (some earlier saves failed)", count, formatDuration(result.Duration))
-				}
+				s.status = fmt.Sprintf("Found %d match(es) in %s", count, formatDuration(result.Duration))
 				if !endless {
 					s.running = false
 				}
 			}
 			s.mu.Unlock()
+			if soundEnabled && time.Since(lastSound) >= 2*time.Second {
+				lastSound = time.Now()
+				go playMatchSound()
+			}
 			if !endless || hitLimit {
 				cancel()
 				s.updateEstimate()
-				w.Invalidate()
-				continue
 			}
-			if time.Since(lastInv) >= 50*time.Millisecond {
-				lastInv = time.Now()
-				w.Invalidate()
-			}
+			w.Invalidate()
 		}
 	}()
-}
-
-func (s *state) waitResults() {
-	s.mu.Lock()
-	ch := s.resultDone
-	s.mu.Unlock()
-	if ch != nil {
-		<-ch
-	}
 }
 
 func (s *state) stop() {
@@ -637,11 +652,7 @@ func (s *state) stop() {
 	s.running = false
 	count := len(s.results)
 	if count > 0 {
-		if s.saved {
-			s.status = fmt.Sprintf("Stopped — %d match(es) saved to exports", count)
-		} else {
-			s.status = fmt.Sprintf("Stopped — %d match(es) found", count)
-		}
+		s.status = fmt.Sprintf("Stopped — %d match(es) found", count)
 	} else {
 		s.status = "Stopped"
 	}
@@ -652,64 +663,22 @@ func (s *state) stop() {
 	s.updateEstimate()
 }
 
-func exportDir() (string, error) {
-	// Save into an "exports" folder next to the executable, not the working directory
-	exePath, err := os.Executable()
-	if err != nil {
-		return "", err
-	}
-	dir := filepath.Join(filepath.Dir(exePath), "exports")
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return "", err
-	}
-	return dir, nil
-}
-
-// matchedPattern returns the longest prefix in patterns that addr starts with
-// (used as the subfolder name inside exports/).
-func matchedPattern(addr string, patterns []string) string {
-	base := strings.TrimSuffix(strings.TrimSuffix(addr, ".b32.i2p"), ".onion")
-	best := ""
-	for _, p := range patterns {
-		if len(p) > len(best) && strings.HasPrefix(base, p) {
-			best = p
-		}
-	}
-	return best
-}
-
-func saveResult(exportsDir string, network address.Network, r generator.Result, pattern string) error {
-	targetDir := exportsDir
-	if pattern != "" {
-		targetDir = filepath.Join(exportsDir, pattern)
-		if err := os.MkdirAll(targetDir, 0700); err != nil {
-			return err
-		}
-	}
-	addr := r.Candidate.FullAddress()
-	switch network {
-	case address.NetworkTorV3:
-		return r.Candidate.SaveKeys(filepath.Join(targetDir, addr))
-	default:
-		return r.Candidate.SaveKeys(filepath.Join(targetDir, addr+".dat"))
-	}
-}
-
 func (s *state) save() {
 	s.mu.Lock()
 	results := make([]generator.Result, len(s.results))
 	copy(results, s.results)
 	network := s.network
-	patterns := append([]string(nil), s.matchPrefixes...)
 	s.mu.Unlock()
 	if len(results) == 0 {
 		return
 	}
 
-	exportsDir, err := exportDir()
+	dir, err := s.keysFolder()
+	if err == nil {
+		err = os.MkdirAll(dir, 0700)
+	}
 	if err != nil {
 		s.mu.Lock()
-		s.saved = false
 		s.status = "Save error: " + err.Error()
 		s.mu.Unlock()
 		return
@@ -718,29 +687,53 @@ func (s *state) save() {
 	saved := 0
 	var lastErr string
 	for _, r := range results {
-		pat := matchedPattern(r.Address, patterns)
-		if err := saveResult(exportsDir, network, r, pat); err != nil {
-			lastErr = err.Error()
-			continue
+		addr := r.Candidate.FullAddress()
+
+		switch network {
+		case address.NetworkTorV3:
+			savePath := filepath.Join(dir, addr)
+			if err := r.Candidate.SaveKeys(savePath); err != nil {
+				lastErr = err.Error()
+				continue
+			}
+		default:
+			savePath := filepath.Join(dir, addr+".dat")
+			if err := r.Candidate.SaveKeys(savePath); err != nil {
+				lastErr = err.Error()
+				continue
+			}
 		}
 		saved++
 	}
 
 	s.mu.Lock()
 	if lastErr != "" && saved == 0 {
-		s.saved = false
 		s.status = "Save error: " + lastErr
 	} else if lastErr != "" {
-		s.saved = false
-		s.status = fmt.Sprintf("%d of %d keys saved to %s (some failed)", saved, len(results), exportsDir)
+		s.status = fmt.Sprintf("%d of %d keys saved to %s (some failed)", saved, len(results), displayPath(dir))
 	} else if saved == 1 {
-		s.status = "Keys saved to " + exportsDir
+		s.status = "Keys saved to " + displayPath(dir)
 		s.saved = true
 	} else {
-		s.status = fmt.Sprintf("%d keys saved to %s", saved, exportsDir)
+		s.status = fmt.Sprintf("%d keys saved to %s", saved, displayPath(dir))
 		s.saved = true
 	}
 	s.mu.Unlock()
+}
+
+// sliderCores is the number of cores the core slider selects at a position
+// from 0 to 1.
+func sliderCores(value float32, maxCores int) int {
+	cores := int(value*float32(maxCores-1)+0.5) + 1
+	return min(max(cores, 1), maxCores)
+}
+
+// coresSlider is the slider position that selects the given number of cores.
+func coresSlider(cores, maxCores int) float32 {
+	if maxCores <= 1 {
+		return 1
+	}
+	return float32(cores-1) / float32(maxCores-1)
 }
 
 func (s *state) hasUnsavedResults() bool {

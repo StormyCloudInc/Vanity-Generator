@@ -16,6 +16,7 @@ Instead of accepting a randomly generated address, search for one that starts wi
 - **GPU acceleration** — Metal (macOS), OpenCL (Windows/Linux) for massively parallel I2P key searching
 - **Parallel CPU generation** — uses all available CPU cores (~22M keys/sec per core for I2P, ~8M for Tor on an Apple M4)
 - **Real-time progress** — live speed, checked count, and estimated time to find a match
+- **Headless CLI** — run a search from a terminal without the window, for servers and scripts (see [Headless CLI](#headless-cli))
 - **Auto-update** — checks for new releases on GitHub and updates in-place
 - **Code signed** — all platform binaries are signed and verifiable
 - **Dark mode UI** — clean, modern interface built with [Gio](https://gioui.org)
@@ -43,6 +44,19 @@ All binaries are code signed:
 4. Adjust the CPU cores slider and, for I2P, enable GPU if available
 5. Click **Start search**
 6. When a match is found, click **Save keys** to export the private keys
+
+### Where keys are saved
+
+Keys go to the folder shown under **Save keys to** in the **⋯** menu. Click it to choose another folder; **Open keys folder** shows the current one in your file manager.
+
+Until you choose one, the folder is:
+
+| Platform | Folder |
+|---|---|
+| Windows, Linux | The folder the program is in |
+| macOS | `Vanity Keys` in your home folder |
+
+On Linux, choosing a folder needs `zenity` or `kdialog` installed.
 
 ### I2P
 
@@ -94,6 +108,91 @@ The GPU switch only appears for I2P, and only when a compute device is detected 
   - **Intel**: `intel-opencl-icd`
 
   Verify detection with `clinfo` (`sudo apt install clinfo`) — if `clinfo` shows no GPU, the app won't either. Launching the app from a terminal prints `[gpu]` diagnostic lines explaining what was (or wasn't) detected.
+
+## Headless CLI
+
+The same program also runs from a terminal without opening its window, for servers, SSH sessions and scripts. It does so whenever it is started with one of the options below.
+
+### 1. Find the program
+
+- **Linux** — the downloaded file is the program. Make it executable once:
+  ```bash
+  chmod +x vanitygenerator_linux_signed
+  ./vanitygenerator_linux_signed -version
+  ```
+  No display is needed, but the graphics libraries the app is linked with must be installed. `ldd ./vanitygenerator_linux_signed | grep "not found"` lists any that are missing.
+- **macOS** — the program is inside the app:
+  ```bash
+  "/Applications/Vanity Domain Generator.app/Contents/MacOS/vanitygenerator" -version
+  ```
+- **Windows** — run the `.exe` from Command Prompt with `start /wait`, so that the prompt waits for the search to finish:
+  ```bat
+  start /wait vanitygenerator_windows_signed.exe -prefix storm
+  ```
+
+The examples below call it `vanitygenerator`.
+
+### 2. Run a search
+
+```bash
+# I2P address starting with "storm", using every CPU core and the GPU
+vanitygenerator -prefix storm
+
+# Whichever of several prefixes turns up first
+vanitygenerator -prefix storm,cloud,rain
+
+# Tor v3 address on 4 cores, keys saved in ./keys
+vanitygenerator -network torv3 -prefix storm -cores 4 -out keys
+
+# Keep collecting matches until stopped with Ctrl-C
+vanitygenerator -prefix storm -endless -out keys
+
+# GPU only, leaving the CPU free
+vanitygenerator -prefix storm -cores 0
+```
+
+The search stops at the first match unless `-endless` is given. Ctrl-C stops it at any time; keys found up to then are already saved.
+
+### 3. Collect the keys
+
+Every match is saved as soon as it is found, in the directory given with `-out` (the current directory if there is none), and printed as one line with the address, a tab, and the path of its keys:
+
+```
+stormq5w…7ltb2u4ohsxy6bq.b32.i2p	keys/stormq5w…7ltb2u4ohsxy6bq.b32.i2p.dat
+```
+
+The keys are in the same formats the app saves: a `.dat` file for I2P and a hidden service directory for Tor (see [I2P](#i2p) and [Tor v3](#tor-v3) above). Keep them safe — anyone with these files can operate the corresponding hidden service.
+
+### Options
+
+| Option | Meaning |
+|--------|---------|
+| `-prefix` | Prefix to search for; several can be given, separated by commas or spaces |
+| `-network` | `i2p` (default) or `torv3` |
+| `-cores` | Number of CPU cores to use (default: all); `0` searches on the GPU alone |
+| `-gpu` | Use the GPU for I2P searches if there is one (default on; `-gpu=false` turns it off) |
+| `-gpu-device` | Index of the GPU to use, as `-list-gpus` shows it (default: the first one) |
+| `-list-gpus` | List the usable GPUs and exit |
+| `-endless` | Keep searching after the first match, until interrupted |
+| `-out` | Directory to save the keys in (default: the current directory) |
+| `-version` | Print the version and exit |
+| `-h` | Show the options |
+
+### Scripts and long searches
+
+Only matches are written to standard output; progress and messages go to standard error. The exit code is 0 after a match, 1 if the search was stopped before one, and 2 for a mistake in the options.
+
+```bash
+# Use the address in a script
+addr=$(vanitygenerator -prefix storm -out keys | cut -f1)
+
+# Leave a long search running on a server after logging out
+nohup vanitygenerator -prefix stormycloud -out keys > found.txt 2> search.log &
+tail -f search.log    # speed and progress, one line every 30 seconds
+cat found.txt         # the address and key path, once found
+```
+
+On a Linux server, `vanitygenerator -list-gpus` shows whether a GPU can be used; if it lists none, see [GPU requirements](#gpu-requirements).
 
 ## Build from Source
 
@@ -149,11 +248,25 @@ A Tor v3 onion address is the base32 encoding of an Ed25519 public key followed 
 
 ## Configuration
 
-Settings are stored in your platform's config directory (`~/.config/i2p-vanitygen/config.json` on Linux, `%APPDATA%` on Windows):
+The app remembers its settings and saves them as soon as you change one:
 
-- **GPU preference** — remember whether GPU acceleration is enabled
-- **Network preference** — last selected network (I2P or Tor)
+- **Network** — last selected network (I2P or Tor)
+- **CPU cores** — how many cores to search with
+- **GPU** — whether GPU acceleration is on
+- **Keep searching after a match** and **Play sound on match**
+- **Keys folder** — where **Save keys** puts the keys (see [Where keys are saved](#where-keys-are-saved))
+- **Window size**
 - **Update preferences** — skipped version tracking for the auto-updater
+
+They are stored in `config.json` in your platform's config directory:
+
+| Platform | File |
+|---|---|
+| Linux | `~/.config/i2p-vanitygen/config.json` |
+| macOS | `~/Library/Application Support/i2p-vanitygen/config.json` |
+| Windows | `%APPDATA%\i2p-vanitygen\config.json` |
+
+Delete the file to go back to the defaults. Prefixes you type are never stored. The [headless CLI](#headless-cli) does not read this file; it takes everything from its options.
 
 ## Credits
 

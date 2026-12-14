@@ -37,12 +37,12 @@ const (
 type controls struct {
 	prefixEditor  widget.Editor
 	startBtn      widget.Clickable
-	saveBtn        widget.Clickable
-	copyBtn        widget.Clickable
-	openExportsBtn widget.Clickable
+	saveBtn       widget.Clickable
+	copyBtn       widget.Clickable
 	coreSlider    widget.Float
 	gpuToggle     widget.Bool
 	endlessToggle widget.Bool
+	soundToggle   widget.Bool
 	netI2PBtn     widget.Clickable
 	netTorBtn     widget.Clickable
 	scrollList    widget.List
@@ -58,13 +58,14 @@ type controls struct {
 	savePromptDiscard widget.Clickable
 
 	// Header menu
-	menuOpen       bool
-	menuBtn        widget.Clickable
-	menuScrim      widget.Clickable
-	menuExportsBtn widget.Clickable
-	menuReleaseBtn widget.Clickable
-	menuSiteBtn    widget.Clickable
-	menuDonateBtn  widget.Clickable
+	menuOpen        bool
+	menuBtn         widget.Clickable
+	menuScrim       widget.Clickable
+	menuReleaseBtn  widget.Clickable
+	menuSiteBtn     widget.Clickable
+	menuDonateBtn   widget.Clickable
+	menuKeysDirBtn  widget.Clickable
+	menuOpenKeysBtn widget.Clickable
 }
 
 // view is a snapshot of the state fields that background goroutines write.
@@ -75,6 +76,7 @@ type view struct {
 	elapsed  string
 	checked  string
 	estimate string
+	longest  string
 	results  []generator.Result
 	prefixes []string // prefixes the results were searched with
 	update   *updater.Release
@@ -90,6 +92,7 @@ func (s *state) snapshot() view {
 		elapsed:  s.elapsed,
 		checked:  s.checked,
 		estimate: s.estimate,
+		longest:  s.longest,
 		results:  append([]generator.Result(nil), s.results...),
 		prefixes: s.matchPrefixes,
 	}
@@ -105,7 +108,7 @@ func layoutFrame(gtx layout.Context, th *material.Theme, s *state, c *controls) 
 	layoutApp(gtx, th, s, c)
 
 	if c.menuOpen {
-		layoutMenu(gtx, th, c)
+		layoutMenu(gtx, th, c, s.keysFolderName())
 	}
 
 	s.mu.Lock()
@@ -237,7 +240,8 @@ func layoutMenuBtn(gtx layout.Context, c *controls) layout.Dimensions {
 }
 
 // layoutMenu draws the header menu popover over a scrim that closes it.
-func layoutMenu(gtx layout.Context, th *material.Theme, c *controls) {
+// keysFolder is the name of the folder keys are saved in.
+func layoutMenu(gtx layout.Context, th *material.Theme, c *controls, keysFolder string) {
 	c.menuScrim.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 		sz := gtx.Constraints.Max
 		paint.FillShape(gtx.Ops, color.NRGBA{A: 0x66}, clip.Rect{Max: sz}.Op())
@@ -253,8 +257,16 @@ func layoutMenu(gtx layout.Context, th *material.Theme, c *controls) {
 	panel(gtx, 12, colorRaised, colorRaisedBdr, layout.UniformInset(unit.Dp(6)), func(gtx layout.Context) layout.Dimensions {
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return menuItem(gtx, th, &c.menuExportsBtn, "Open exports folder", func(gtx layout.Context) layout.Dimensions {
+				return menuItem(gtx, th, &c.menuKeysDirBtn, "Save keys to", monoLabel(th, 12, keysFolder, colorLabel, font.Normal).Layout)
+			}),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return menuItem(gtx, th, &c.menuOpenKeysBtn, "Open keys folder", func(gtx layout.Context) layout.Dimensions {
 					return arrowIcon(gtx, 16, colorLabel)
+				})
+			}),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return layout.Inset{Top: unit.Dp(6), Bottom: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					return hairline(gtx, colorRaisedBdr)
 				})
 			}),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -488,6 +500,7 @@ func segmentBtn(gtx layout.Context, th *material.Theme, btn *widget.Clickable, n
 }
 
 func layoutPrefix(gtx layout.Context, th *material.Theme, s *state, c *controls, v view) layout.Dimensions {
+	msg, isErr := prefixHint(s)
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 		layout.Rigid(sectionLabel(th, "PREFIX")),
 		layout.Rigid(vspace(8)),
@@ -497,7 +510,6 @@ func layoutPrefix(gtx layout.Context, th *material.Theme, s *state, c *controls,
 		layout.Rigid(vspace(8)),
 		// Validation error, or what the prefix costs
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			msg, isErr := prefixHint(s)
 			clr := colorLabel
 			if isErr {
 				clr = colorDangerText
@@ -512,6 +524,15 @@ func layoutPrefix(gtx layout.Context, th *material.Theme, s *state, c *controls,
 				}),
 			)
 		}),
+		// An endless search also says how long its longest prefix takes
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			if isErr || v.longest == "" {
+				return layout.Dimensions{}
+			}
+			lbl := monoLabel(th, 12, "longest prefix "+v.longest, colorLabel, font.Normal)
+			lbl.Alignment = text.End
+			return layout.Inset{Top: unit.Dp(4)}.Layout(gtx, lbl.Layout)
+		}),
 	)
 }
 
@@ -523,16 +544,16 @@ func prefixHint(s *state) (msg string, isErr bool) {
 	}
 	switch n := len(s.prefixes); n {
 	case 0:
-		return "Separate several prefixes with commas", false
+		return "Separate multiple prefixes with commas or spaces", false
 	case 1:
 		l := len(s.prefixes[0])
 		unit := "characters"
 		if l == 1 {
 			unit = "character"
 		}
-		return fmt.Sprintf("%d %s · ~%s attempts", l, unit, formatAttempts(s.scheme.EstimateAttempts(l))), false
+		return fmt.Sprintf("%d %s · ~%s attempts", l, unit, formatAttempts(s.combinedAttempts())), false
 	default:
-		return fmt.Sprintf("%d prefixes", n), false
+		return fmt.Sprintf("%d prefixes · ~%s attempts", n, formatAttempts(s.combinedAttempts())), false
 	}
 }
 
@@ -555,7 +576,7 @@ func layoutPrefixField(gtx layout.Context, th *material.Theme, s *state, c *cont
 					if used == 0 {
 						used = len(hint)
 					}
-					if !strings.Contains(typed, ",") {
+					if !strings.ContainsAny(typed, ",; \t\n\r") {
 						cell := monoCellWidth(gtx, th, fnt, size)
 						suffix := s.scheme.Suffix()
 						dots := int(float32(gtx.Constraints.Max.X)/cell) - used - len(suffix)
@@ -641,6 +662,20 @@ func layoutComputePanel(gtx layout.Context, th *material.Theme, s *state, c *con
 			layout.Rigid(hspace(16)),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return toggle(gtx, &c.endlessToggle)
+			}),
+		)
+	})
+
+	// Sound notification on match
+	rows = append(rows, func(gtx layout.Context) layout.Dimensions {
+		return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+			layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+				gtx.Constraints.Min.X = gtx.Constraints.Max.X
+				return uiLabel(th, 14, "Play sound on match", colorText, font.SemiBold).Layout(gtx)
+			}),
+			layout.Rigid(hspace(16)),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return toggle(gtx, &c.soundToggle)
 			}),
 		)
 	})
@@ -804,10 +839,6 @@ func layoutResults(gtx layout.Context, th *material.Theme, c *controls, v view) 
 				return layout.Flex{}.Layout(gtx,
 					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 						return actionBtn(gtx, th, &c.copyBtn, copyLabel, btnOnAccent, 44, 14)
-					}),
-					layout.Rigid(hspace(8)),
-					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-						return actionBtn(gtx, th, &c.openExportsBtn, "Open exports", btnOnAccent, 44, 14)
 					}),
 					layout.Rigid(hspace(8)),
 					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {

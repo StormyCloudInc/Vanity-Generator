@@ -78,12 +78,19 @@ func (s *state) chooseKeysFolder(w *app.Window) {
 	w.Invalidate()
 }
 
+// makeKeysFolder returns the folder keys are saved in, creating it if it is
+// not there yet.
+func (s *state) makeKeysFolder() (string, error) {
+	dir, err := s.keysFolder()
+	if err != nil {
+		return "", err
+	}
+	return dir, os.MkdirAll(dir, 0700)
+}
+
 // openKeysFolder shows the keys folder in the system's file manager.
 func (s *state) openKeysFolder() {
-	dir, err := s.keysFolder()
-	if err == nil {
-		err = os.MkdirAll(dir, 0700)
-	}
+	dir, err := s.makeKeysFolder()
 	if err != nil {
 		s.mu.Lock()
 		s.status = "Keys folder: " + err.Error()

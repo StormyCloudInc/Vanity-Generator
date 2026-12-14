@@ -35,19 +35,20 @@ const (
 
 // controls holds the widget state for the main window.
 type controls struct {
-	prefixEditor  widget.Editor
-	startBtn      widget.Clickable
-	saveBtn       widget.Clickable
-	copyBtn       widget.Clickable
-	coreSlider    widget.Float
-	gpuToggle     widget.Bool
-	endlessToggle widget.Bool
-	soundToggle   widget.Bool
-	netI2PBtn     widget.Clickable
-	netTorBtn     widget.Clickable
-	scrollList    widget.List
-	maxCores      int
-	copiedAt      time.Time
+	prefixEditor   widget.Editor
+	startBtn       widget.Clickable
+	saveBtn        widget.Clickable
+	copyBtn        widget.Clickable
+	coreSlider     widget.Float
+	gpuToggle      widget.Bool
+	endlessToggle  widget.Bool
+	soundToggle    widget.Bool
+	autoSaveToggle widget.Bool
+	netI2PBtn      widget.Clickable
+	netTorBtn      widget.Clickable
+	scrollList     widget.List
+	maxCores       int
+	copiedAt       time.Time
 
 	// Update banner and dialogs
 	updateBannerBtn   widget.Clickable
@@ -78,6 +79,7 @@ type view struct {
 	estimate string
 	longest  string
 	results  []generator.Result
+	saved    bool     // the keys of all results are saved
 	prefixes []string // prefixes the results were searched with
 	update   *updater.Release
 }
@@ -94,6 +96,7 @@ func (s *state) snapshot() view {
 		estimate: s.estimate,
 		longest:  s.longest,
 		results:  append([]generator.Result(nil), s.results...),
+		saved:    s.saved,
 		prefixes: s.matchPrefixes,
 	}
 	if s.updateAvailable {
@@ -260,6 +263,9 @@ func layoutMenu(gtx layout.Context, th *material.Theme, c *controls, keysFolder 
 				return menuItem(gtx, th, &c.menuKeysDirBtn, "Save keys to", monoLabel(th, 12, keysFolder, colorLabel, font.Normal).Layout)
 			}),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return menuToggle(gtx, th, &c.autoSaveToggle, "Save keys automatically")
+			}),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return menuItem(gtx, th, &c.menuOpenKeysBtn, "Open keys folder", func(gtx layout.Context) layout.Dimensions {
 					return arrowIcon(gtx, 16, colorLabel)
 				})
@@ -295,17 +301,39 @@ func menuItem(gtx layout.Context, th *material.Theme, btn *widget.Clickable, lab
 	sz := image.Pt(gtx.Constraints.Max.X, gtx.Dp(44))
 	gtx.Constraints = layout.Exact(sz)
 	return btn.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-		if btn.Hovered() {
-			fillRRect(gtx, sz, 8, colorRaisedBdr, color.NRGBA{})
+		return menuRow(gtx, th, btn.Hovered(), label, trailing)
+	})
+}
+
+// menuToggle is a menu item that turns a setting on and off. A click anywhere
+// on it flips the switch.
+func menuToggle(gtx layout.Context, th *material.Theme, b *widget.Bool, label string) layout.Dimensions {
+	sz := image.Pt(gtx.Constraints.Max.X, gtx.Dp(44))
+	gtx.Constraints = layout.Exact(sz)
+	return b.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		off := colorRaisedBdr
+		if b.Hovered() {
+			off = colorBg // the hovered item has the color of an off switch
 		}
-		pointer.CursorPointer.Add(gtx.Ops)
-		return layout.Inset{Left: unit.Dp(12), Right: unit.Dp(12)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-			return row(gtx, 44, func(gtx layout.Context) layout.Dimensions {
-				return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
-					layout.Flexed(1, uiLabel(th, 14, label, colorText, font.Medium).Layout),
-					layout.Rigid(trailing),
-				)
-			})
+		return menuRow(gtx, th, b.Hovered(), label, func(gtx layout.Context) layout.Dimensions {
+			return toggleSwitch(gtx, b.Value, off)
+		})
+	})
+}
+
+// menuRow draws a menu item: its label, and something at the trailing edge.
+func menuRow(gtx layout.Context, th *material.Theme, hovered bool, label string, trailing layout.Widget) layout.Dimensions {
+	sz := gtx.Constraints.Max
+	if hovered {
+		fillRRect(gtx, sz, 8, colorRaisedBdr, color.NRGBA{})
+	}
+	pointer.CursorPointer.Add(gtx.Ops)
+	return layout.Inset{Left: unit.Dp(12), Right: unit.Dp(12)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		return row(gtx, 44, func(gtx layout.Context) layout.Dimensions {
+			return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+				layout.Flexed(1, uiLabel(th, 14, label, colorText, font.Medium).Layout),
+				layout.Rigid(trailing),
+			)
 		})
 	})
 }
@@ -802,6 +830,9 @@ func layoutResults(gtx layout.Context, th *material.Theme, c *controls, v view) 
 			meta += " · " + formatUint(n) + " attempts"
 		}
 	}
+	if v.saved {
+		saveLabel = "Open keys folder"
+	}
 	if copied := c.copiedAt.Add(copiedFor); gtx.Now.Before(copied) {
 		copyLabel = "Copied"
 		gtx.Execute(op.InvalidateCmd{At: copied})
@@ -927,24 +958,30 @@ func actionBtn(gtx layout.Context, th *material.Theme, btn *widget.Clickable, la
 // toggle draws an on/off switch.
 func toggle(gtx layout.Context, b *widget.Bool) layout.Dimensions {
 	return b.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-		sz := image.Pt(gtx.Dp(44), gtx.Dp(26))
-		pad := gtx.Dp(3)
-		d := sz.Y - 2*pad
-
-		track, knob, x := colorRaisedBdr, colorLabel, pad
-		if b.Value {
-			track, knob, x = colorAccent, colorAccentInk, sz.X-pad-d
-		}
-		if !gtx.Enabled() {
-			track.A = 0x80
-		} else {
-			pointer.CursorPointer.Add(gtx.Ops)
-		}
-		fillRRect(gtx, sz, 13, track, color.NRGBA{})
-		knobShape := clip.Ellipse{Min: image.Pt(x, pad), Max: image.Pt(x+d, pad+d)}
-		paint.FillShape(gtx.Ops, knob, knobShape.Op(gtx.Ops))
-		return layout.Dimensions{Size: sz}
+		return toggleSwitch(gtx, b.Value, colorRaisedBdr)
 	})
+}
+
+// toggleSwitch draws the switch of a toggle. off is the color of its track
+// when it is off, picked to stand out from what is behind it.
+func toggleSwitch(gtx layout.Context, on bool, off color.NRGBA) layout.Dimensions {
+	sz := image.Pt(gtx.Dp(44), gtx.Dp(26))
+	pad := gtx.Dp(3)
+	d := sz.Y - 2*pad
+
+	track, knob, x := off, colorLabel, pad
+	if on {
+		track, knob, x = colorAccent, colorAccentInk, sz.X-pad-d
+	}
+	if !gtx.Enabled() {
+		track.A = 0x80
+	} else {
+		pointer.CursorPointer.Add(gtx.Ops)
+	}
+	fillRRect(gtx, sz, 13, track, color.NRGBA{})
+	knobShape := clip.Ellipse{Min: image.Pt(x, pad), Max: image.Pt(x+d, pad+d)}
+	paint.FillShape(gtx.Ops, knob, knobShape.Op(gtx.Ops))
+	return layout.Dimensions{Size: sz}
 }
 
 // panel draws a full-width rounded box behind content. A zero fill or border

@@ -45,9 +45,11 @@ type state struct {
 	lastResult    *generator.Result
 	endless      bool // keep searching after first match
 	soundEnabled bool // play notification sound when a match is found
+	autoSave     bool // save keys as soon as they are found
 	saved        bool // true after results have been saved
 	cancel        context.CancelFunc
 	gen           *generator.Generator
+	searchDone    chan struct{} // closed when the search has handled its last match
 
 	// Unsaved results warning
 	showSavePrompt   bool
@@ -98,6 +100,7 @@ func Run(w *app.Window) error {
 	c.gpuToggle.Value = last.useGPU
 	c.endlessToggle.Value = last.endless
 	c.soundToggle.Value = last.sound
+	c.autoSaveToggle.Value = last.autoSave
 
 	var initScheme address.Scheme
 	switch last.network {
@@ -113,6 +116,7 @@ func Run(w *app.Window) error {
 		scheme:       initScheme,
 		endless:      last.endless,
 		soundEnabled: last.sound,
+		autoSave:     last.autoSave,
 		keysDir:      last.keysDir,
 		status:       "Idle",
 		estimate:     "Awaiting input...",
@@ -183,6 +187,7 @@ func Run(w *app.Window) error {
 		switch e := w.Event().(type) {
 		case app.DestroyEvent:
 			s.stop()
+			s.waitForSearch() // a match may still be on its way to disk
 			// Auto-save unsaved results on close
 			if s.hasUnsavedResults() {
 				s.save()
@@ -299,8 +304,13 @@ func Run(w *app.Window) error {
 					s.start(w)
 				}
 			}
+			// Once the keys are saved, the button shows where they are
 			if c.saveBtn.Clicked(gtx) {
-				s.save()
+				if s.hasUnsavedResults() {
+					s.save()
+				} else {
+					s.openKeysFolder()
+				}
 			}
 
 			// Handle network selector
@@ -361,6 +371,18 @@ func Run(w *app.Window) error {
 			// Sync sound toggle
 			if !s.running && c.soundToggle.Value != s.soundEnabled {
 				s.soundEnabled = c.soundToggle.Value
+			}
+
+			// Sync auto-save toggle. It is in the menu, which stays open to a
+			// running search: matches found from then on are saved, and so
+			// are the ones already on screen.
+			if c.autoSaveToggle.Value != s.autoSave {
+				s.mu.Lock()
+				s.autoSave = c.autoSaveToggle.Value
+				s.mu.Unlock()
+				if s.autoSave && s.hasUnsavedResults() {
+					s.save()
+				}
 			}
 
 			// Store the settings as soon as one changes. Waiting for the window
@@ -584,11 +606,14 @@ func (s *state) start(w *app.Window) {
 	gen := generator.New(s.scheme, s.prefixes, s.cores, s.useGPU, gpuDeviceIndex)
 	speedKey := s.speedKey()
 	soundEnabled := s.soundEnabled
+	network := s.network
 	ctx, cancel := context.WithCancel(context.Background())
 
+	searchDone := make(chan struct{})
 	s.mu.Lock()
 	s.gen = gen
 	s.cancel = cancel
+	s.searchDone = searchDone
 	s.mu.Unlock()
 
 	resultCh, statsCh := gen.Start(ctx)
@@ -613,32 +638,15 @@ func (s *state) start(w *app.Window) {
 	}()
 
 	go func() {
-		const maxResults = 100
+		defer close(searchDone)
 		var lastSound time.Time
 		for result := range resultCh {
-			s.mu.Lock()
-			s.results = append(s.results, result)
-			s.lastResult = &s.results[len(s.results)-1]
-			s.result = result.Address
-			s.saved = false
-			count := len(s.results)
-			endless := s.endless
-			hitLimit := endless && count >= maxResults
-			if hitLimit {
-				s.status = fmt.Sprintf("Limit reached — %d matches found", count)
-				s.running = false
-			} else {
-				s.status = fmt.Sprintf("Found %d match(es) in %s", count, formatDuration(result.Duration))
-				if !endless {
-					s.running = false
-				}
-			}
-			s.mu.Unlock()
+			over := s.found(result, network)
 			if soundEnabled && time.Since(lastSound) >= 2*time.Second {
 				lastSound = time.Now()
 				go playMatchSound()
 			}
-			if !endless || hitLimit {
+			if over {
 				cancel()
 				s.updateEstimate()
 			}
@@ -647,11 +655,83 @@ func (s *state) start(w *app.Window) {
 	}()
 }
 
+// found adds a match to the results, first saving its keys if auto-save is
+// on. It reports whether the search is over: after the first match, or in an
+// endless search once the list is full.
+func (s *state) found(result generator.Result, network address.Network) (over bool) {
+	const maxResults = 100
+
+	s.mu.Lock()
+	autoSave := s.autoSave
+	s.mu.Unlock()
+	var dir string
+	var saveErr error
+	if autoSave {
+		if dir, saveErr = s.makeKeysFolder(); saveErr == nil {
+			saveErr = saveKeys(dir, network, result)
+		}
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.results = append(s.results, result)
+	s.lastResult = &s.results[len(s.results)-1]
+	s.result = result.Address
+	count := len(s.results)
+	// Saved means all of them: one that failed earlier still needs saving
+	s.saved = autoSave && saveErr == nil && (count == 1 || s.saved)
+
+	over = !s.endless || count >= maxResults
+	if s.endless && over {
+		s.status = fmt.Sprintf("Limit reached — %d matches found", count)
+	} else {
+		s.status = fmt.Sprintf("Found %d match(es) in %s", count, formatDuration(result.Duration))
+	}
+	switch {
+	case saveErr != nil:
+		s.status += ", not saved: " + saveErr.Error()
+	case s.saved:
+		s.status += ", saved to " + displayPath(dir)
+	}
+	if over {
+		s.running = false
+	}
+	return over
+}
+
+// waitForSearch returns once a stopped search has handled its last match. It
+// gives up after a few seconds, so that a search that hangs cannot keep the
+// program from closing.
+func (s *state) waitForSearch() {
+	s.mu.Lock()
+	done := s.searchDone
+	s.mu.Unlock()
+	if done == nil {
+		return
+	}
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+	}
+}
+
+// saveKeys writes the keys of a match into dir: a .dat file for I2P, a hidden
+// service directory for Tor.
+func saveKeys(dir string, network address.Network, r generator.Result) error {
+	name := r.Candidate.FullAddress()
+	if network != address.NetworkTorV3 {
+		name += ".dat"
+	}
+	return r.Candidate.SaveKeys(filepath.Join(dir, name))
+}
+
 func (s *state) stop() {
 	s.mu.Lock()
 	s.running = false
 	count := len(s.results)
-	if count > 0 {
+	if count > 0 && s.saved {
+		s.status = fmt.Sprintf("Stopped — %d match(es) saved", count)
+	} else if count > 0 {
 		s.status = fmt.Sprintf("Stopped — %d match(es) found", count)
 	} else {
 		s.status = "Stopped"
@@ -673,10 +753,7 @@ func (s *state) save() {
 		return
 	}
 
-	dir, err := s.keysFolder()
-	if err == nil {
-		err = os.MkdirAll(dir, 0700)
-	}
+	dir, err := s.makeKeysFolder()
 	if err != nil {
 		s.mu.Lock()
 		s.status = "Save error: " + err.Error()
@@ -687,21 +764,9 @@ func (s *state) save() {
 	saved := 0
 	var lastErr string
 	for _, r := range results {
-		addr := r.Candidate.FullAddress()
-
-		switch network {
-		case address.NetworkTorV3:
-			savePath := filepath.Join(dir, addr)
-			if err := r.Candidate.SaveKeys(savePath); err != nil {
-				lastErr = err.Error()
-				continue
-			}
-		default:
-			savePath := filepath.Join(dir, addr+".dat")
-			if err := r.Candidate.SaveKeys(savePath); err != nil {
-				lastErr = err.Error()
-				continue
-			}
+		if err := saveKeys(dir, network, r); err != nil {
+			lastErr = err.Error()
+			continue
 		}
 		saved++
 	}
@@ -711,12 +776,14 @@ func (s *state) save() {
 		s.status = "Save error: " + lastErr
 	} else if lastErr != "" {
 		s.status = fmt.Sprintf("%d of %d keys saved to %s (some failed)", saved, len(results), displayPath(dir))
-	} else if saved == 1 {
-		s.status = "Keys saved to " + displayPath(dir)
-		s.saved = true
 	} else {
-		s.status = fmt.Sprintf("%d keys saved to %s", saved, displayPath(dir))
-		s.saved = true
+		if saved == 1 {
+			s.status = "Keys saved to " + displayPath(dir)
+		} else {
+			s.status = fmt.Sprintf("%d keys saved to %s", saved, displayPath(dir))
+		}
+		// A match that arrived in the meantime is not among them
+		s.saved = len(s.results) == len(results)
 	}
 	s.mu.Unlock()
 }

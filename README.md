@@ -43,11 +43,13 @@ All binaries are code signed:
 3. Enter your desired prefix (valid characters: `a-z`, `2-7` for I2P; `a-z`, `2-7` for Tor)
 4. Adjust the CPU cores slider and, for I2P, enable GPU if available
 5. Click **Start search**
-6. When a match is found, click **Save keys** to export the private keys
+6. When a match is found, click **Save keys** to export the private keys — or turn on **Save keys automatically** in the **⋯** menu and every match is saved as soon as it is found
 
 ### Where keys are saved
 
 Keys go to the folder shown under **Save keys to** in the **⋯** menu. Click it to choose another folder; **Open keys folder** shows the current one in your file manager.
+
+With **Save keys automatically** on in the same menu, each match goes to that folder the moment it is found, so nothing is lost if a long search is interrupted. You can turn it on during a search; that also saves the matches already on screen. Once the keys are saved, the **Save keys** button becomes **Open keys folder**.
 
 Until you choose one, the folder is:
 
@@ -255,6 +257,7 @@ The app remembers its settings and saves them as soon as you change one:
 - **GPU** — whether GPU acceleration is on
 - **Keep searching after a match** and **Play sound on match**
 - **Keys folder** — where **Save keys** puts the keys (see [Where keys are saved](#where-keys-are-saved))
+- **Save keys automatically** — whether each match is saved as soon as it is found
 - **Window size**
 - **Update preferences** — skipped version tracking for the auto-updater
 

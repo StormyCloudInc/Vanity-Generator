@@ -46,7 +46,11 @@ static struct {
 #define HIP_MEMCPY_DEVICE_TO_HOST 2
 
 // Number of 32-bit words in the parameter buffer passed with every batch.
-#define HIP_PARAM_WORDS 52
+#define HIP_PARAM_WORDS 176
+
+// Number of 32-bit words in the result buffer: a found flag and the matching
+// nonce for each prefix the kernel can look for.
+#define HIP_RESULT_WORDS 64
 
 // Threads per block of the kernel launch
 #define HIP_BLOCK_SIZE 256
@@ -154,8 +158,8 @@ static void hipFreeWorker(void* handle) {
 }
 
 // source: HIP C++ source defining the kernel "vanity_search", which takes the
-// parameter buffer, a two-word result buffer (found flag, matching nonce) and
-// the number of threads that have work.
+// parameter buffer, the result buffer and the number of threads that have
+// work.
 // arch: GPU architecture to compile for (such as "gfx90a"), or an empty
 // string for that of the device.
 // Returns NULL on failure, with the reason in err.
@@ -221,7 +225,7 @@ static void* hipNewWorker(int device, const char* source, const char* arch, char
         return NULL;
     }
 
-    unsigned int zero[2] = {0, 0};
+    unsigned int zero[HIP_RESULT_WORDS] = {0};
     if ((code = hip.hipMalloc(&w->paramsBuf, HIP_PARAM_WORDS * sizeof(unsigned int))) != 0) w->paramsBuf = NULL;
     if (code == 0 && (code = hip.hipMalloc(&w->outBuf, sizeof(zero))) != 0) w->outBuf = NULL;
     if (code == 0) code = hip.hipMemcpy(w->outBuf, zero, sizeof(zero), HIP_MEMCPY_HOST_TO_DEVICE);
@@ -234,10 +238,10 @@ static void* hipNewWorker(int device, const char* source, const char* arch, char
 }
 
 // Runs count kernel threads with the given HIP_PARAM_WORDS parameters.
-// Sets *found to nonzero if a thread matched and *nonce to its nonce.
+// Copies the HIP_RESULT_WORDS of the result buffer to out.
 // Returns 0 on success, otherwise the HIP error code.
 static int hipRunBatch(void* handle, const unsigned int* params, unsigned int count,
-                       unsigned int* found, unsigned int* nonce) {
+                       unsigned int* out) {
     HipWorker* w = (HipWorker*)handle;
 
     // The current device belongs to the calling thread, which may differ
@@ -248,10 +252,11 @@ static int hipRunBatch(void* handle, const unsigned int* params, unsigned int co
     code = hip.hipMemcpy(w->paramsBuf, params, HIP_PARAM_WORDS * sizeof(unsigned int), HIP_MEMCPY_HOST_TO_DEVICE);
     if (code != 0) return code;
 
-    // Reset the found flag if the last batch set it
-    unsigned int out[2] = {0, 0};
+    // Reset the found flags if the last batch set one
+    const size_t outSize = HIP_RESULT_WORDS * sizeof(unsigned int);
     if (w->outDirty) {
-        code = hip.hipMemcpy(w->outBuf, out, sizeof(out), HIP_MEMCPY_HOST_TO_DEVICE);
+        unsigned int zero[HIP_RESULT_WORDS] = {0};
+        code = hip.hipMemcpy(w->outBuf, zero, outSize, HIP_MEMCPY_HOST_TO_DEVICE);
         if (code != 0) return code;
         w->outDirty = 0;
     }
@@ -265,12 +270,12 @@ static int hipRunBatch(void* handle, const unsigned int* params, unsigned int co
     // Wait for the kernel, then read results
     code = hip.hipDeviceSynchronize();
     if (code != 0) return code;
-    code = hip.hipMemcpy(out, w->outBuf, sizeof(out), HIP_MEMCPY_DEVICE_TO_HOST);
+    code = hip.hipMemcpy(out, w->outBuf, outSize, HIP_MEMCPY_DEVICE_TO_HOST);
     if (code != 0) return code;
 
-    w->outDirty = out[0] != 0;
-    *found = out[0];
-    *nonce = out[1];
+    for (int i = 0; i < HIP_RESULT_WORDS; i += 2) {
+        if (out[i] != 0) w->outDirty = 1;
+    }
     return 0;
 }
 */
@@ -361,13 +366,11 @@ type hipWorker struct {
 	handle unsafe.Pointer
 }
 
-func (w *hipWorker) runBatch(params *[paramsLength]uint32, threads uint32) (bool, uint32, error) {
-	var found, nonce C.uint
-
-	if code := C.hipRunBatch(w.handle, (*C.uint)(unsafe.Pointer(&params[0])), C.uint(threads), &found, &nonce); code != 0 {
-		return false, 0, fmt.Errorf("HIP kernel execution failed (error %d)", int(code))
+func (w *hipWorker) runBatch(params *[paramsLength]uint32, threads uint32, out *[resultLength]uint32) error {
+	if code := C.hipRunBatch(w.handle, (*C.uint)(unsafe.Pointer(&params[0])), C.uint(threads), (*C.uint)(unsafe.Pointer(&out[0]))); code != 0 {
+		return fmt.Errorf("HIP kernel execution failed (error %d)", int(code))
 	}
-	return found != 0, uint32(nonce), nil
+	return nil
 }
 
 func (w *hipWorker) close() {

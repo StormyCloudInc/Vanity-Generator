@@ -79,13 +79,11 @@ type metalWorker struct {
 	handle unsafe.Pointer
 }
 
-func (w *metalWorker) runBatch(params *[paramsLength]uint32, threads uint32) (bool, uint32, error) {
-	var found, nonce C.uint
-
-	if C.metalRunBatch(w.handle, (*C.uint)(unsafe.Pointer(&params[0])), C.uint(threads), &found, &nonce) == 0 {
-		return false, 0, fmt.Errorf("Metal kernel execution failed")
+func (w *metalWorker) runBatch(params *[paramsLength]uint32, threads uint32, out *[resultLength]uint32) error {
+	if C.metalRunBatch(w.handle, (*C.uint)(unsafe.Pointer(&params[0])), C.uint(threads), (*C.uint)(unsafe.Pointer(&out[0]))) == 0 {
+		return fmt.Errorf("Metal kernel execution failed")
 	}
-	return found != 0, uint32(nonce), nil
+	return nil
 }
 
 func (w *metalWorker) close() {

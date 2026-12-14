@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -84,16 +85,18 @@ type target struct {
 	newWorker func(gpu.WorkerConfig) (*gpu.Worker, error)
 }
 
-// verify searches for a short prefix and checks every match the GPU reports
-// against the address computed on the CPU.
+// verify searches for short prefixes, one of them a lot more common than the
+// other, and checks every match the GPU reports against the address computed
+// on the CPU.
 func (t target) verify() error {
-	const prefix, wanted, limit = "aaaa", 8, 1 << 30
+	const wanted, limit = 8, 1 << 31
+	prefixes := []string{"aaaa", "zz"}
 
 	dest, err := destination.NewRandom()
 	if err != nil {
 		return err
 	}
-	w, err := t.newWorker(gpu.WorkerConfig{DeviceIndex: t.Index, Template: dest.SearchTemplate(), Prefix: prefix})
+	w, err := t.newWorker(gpu.WorkerConfig{DeviceIndex: t.Index, Template: dest.SearchTemplate(), Prefixes: prefixes})
 	if err != nil {
 		return err
 	}
@@ -102,9 +105,10 @@ func (t target) verify() error {
 	// Start below a change of the counter's high half, to cover both sides
 	counter := uint64(1<<32 - 1<<24)
 	var checked uint64
-	for matches := 0; matches < wanted; {
+	matches := make([]int, len(prefixes))
+	for slices.Min(matches) < wanted {
 		if checked > limit {
-			return fmt.Errorf("%d matches in %d hashes, expected about %d", matches, checked, checked>>(5*len(prefix)))
+			return fmt.Errorf("%d matches of %q in %d hashes", matches, prefixes, checked)
 		}
 		res, err := w.RunBatch(counter)
 		if err != nil {
@@ -112,16 +116,17 @@ func (t target) verify() error {
 		}
 		counter += res.Checked
 		checked += res.Checked
-		if !res.Found {
-			continue
+		for _, match := range res.Matches {
+			dest.SetCounter(match)
+			addr := dest.B32Address()
+			i := slices.IndexFunc(prefixes, func(p string) bool { return strings.HasPrefix(addr, p) })
+			if i < 0 {
+				return fmt.Errorf("GPU match at counter %#x has address %s, wanted one of %q", match, addr, prefixes)
+			}
+			matches[i]++
 		}
-		dest.SetCounter(res.MatchCounter)
-		if addr := dest.B32Address(); !strings.HasPrefix(addr, prefix) {
-			return fmt.Errorf("GPU match at counter %#x has address %s, wanted prefix %q", res.MatchCounter, addr, prefix)
-		}
-		matches++
 	}
-	fmt.Printf("  check ok: %d GPU matches confirmed on the CPU\n", wanted)
+	fmt.Printf("  check ok: %d GPU matches confirmed on the CPU\n", matches[0]+matches[1])
 	return nil
 }
 
@@ -131,7 +136,7 @@ func (t target) measure(duration time.Duration) error {
 	if err != nil {
 		return err
 	}
-	w, err := t.newWorker(gpu.WorkerConfig{DeviceIndex: t.Index, Template: dest.SearchTemplate(), Prefix: "zzzzzzzzzzzz"})
+	w, err := t.newWorker(gpu.WorkerConfig{DeviceIndex: t.Index, Template: dest.SearchTemplate(), Prefixes: []string{"zzzzzzzzzzzz"}})
 	if err != nil {
 		return err
 	}

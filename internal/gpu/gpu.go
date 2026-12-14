@@ -21,14 +21,13 @@ const ProbeEnv = "VANITYGEN_GPU_PROBE"
 type WorkerConfig struct {
 	DeviceIndex int
 	Template    [40]uint32 // from destination.SearchTemplate: SHA-256 midstate + last two blocks
-	Prefix      string     // target base32 prefix, lowercase
+	Prefixes    []string   // target base32 prefixes, lowercase; the longest past 32 are not searched for
 }
 
 // BatchResult holds the outcome of one GPU batch.
 type BatchResult struct {
-	Found        bool
-	MatchCounter uint64 // counter value that produced the matching prefix
-	Checked      uint64 // number of hashes computed in this batch
+	Matches []uint64 // counter values that produced a matching prefix, at most one for each prefix
+	Checked uint64   // number of hashes computed in this batch
 }
 
 const (
@@ -54,15 +53,16 @@ type Worker struct {
 	params  [paramsLength]uint32
 	hi      uint32 // high half of the counter that params were computed for
 	hasHigh bool
+	out     [resultLength]uint32
 }
 
 // newWorker prepares the search and hands its kernel body to the backend.
 func newWorker(cfg WorkerConfig, start func(kernelBody string) (workerImpl, error)) (*Worker, error) {
-	s, err := newSearch(cfg.Template, cfg.Prefix)
+	s, err := newSearch(cfg.Template, cfg.Prefixes)
 	if err != nil {
 		return nil, err
 	}
-	impl, err := start(kernelBody(s.last))
+	impl, err := start(kernelBody(s.last, s.targets))
 	if err != nil {
 		return nil, err
 	}
@@ -86,8 +86,7 @@ func (w *Worker) RunBatch(counterStart uint64) (BatchResult, error) {
 	count := min(w.size, 1<<32-uint64(lo))
 
 	start := time.Now()
-	found, nonce, err := w.impl.runBatch(&w.params, uint32(count/hashesPerThread))
-	if err != nil {
+	if err := w.impl.runBatch(&w.params, uint32(count/hashesPerThread), &w.out); err != nil {
 		return BatchResult{}, err
 	}
 	if elapsed := time.Since(start); !w.fixedSize && count == w.size {
@@ -98,11 +97,13 @@ func (w *Worker) RunBatch(counterStart uint64) (BatchResult, error) {
 		}
 	}
 
-	return BatchResult{
-		Found:        found,
-		MatchCounter: uint64(hi)<<32 | uint64(nonce),
-		Checked:      count,
-	}, nil
+	res := BatchResult{Checked: count}
+	for i := 0; i < w.search.targets; i++ {
+		if w.out[2*i] != 0 {
+			res.Matches = append(res.Matches, uint64(hi)<<32|uint64(w.out[2*i+1]))
+		}
+	}
+	return res, nil
 }
 
 // Close releases all GPU resources.
@@ -112,9 +113,9 @@ func (w *Worker) Close() {
 
 // workerImpl is the platform-specific backend interface.
 type workerImpl interface {
-	// runBatch runs the kernel on the given number of threads and reports
-	// whether one of them matched, and its nonce.
-	runBatch(params *[paramsLength]uint32, threads uint32) (found bool, nonce uint32, err error)
+	// runBatch runs the kernel on the given number of threads and copies
+	// the result buffer to out.
+	runBatch(params *[paramsLength]uint32, threads uint32, out *[resultLength]uint32) error
 	close()
 }
 

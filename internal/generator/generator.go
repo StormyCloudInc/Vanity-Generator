@@ -52,20 +52,6 @@ func New(scheme address.Scheme, prefixes []string, numCores int, useGPU bool, gp
 	}
 }
 
-// shortestPrefix returns the shortest prefix from the set (used for GPU filtering).
-func (g *Generator) shortestPrefix() string {
-	if len(g.prefixes) == 0 {
-		return ""
-	}
-	shortest := g.prefixes[0]
-	for _, p := range g.prefixes[1:] {
-		if len(p) < len(shortest) {
-			shortest = p
-		}
-	}
-	return shortest
-}
-
 // matchesAny checks if addr starts with any of the configured prefixes.
 func (g *Generator) matchesAny(addr string) bool {
 	for _, p := range g.prefixes {
@@ -192,7 +178,7 @@ func (g *Generator) gpuWorker(ctx context.Context, totalChecked *atomic.Uint64, 
 	gpuW, err := gpu.NewWorker(gpu.WorkerConfig{
 		DeviceIndex: g.gpuDevice,
 		Template:    i2pCand.Dest.SearchTemplate(),
-		Prefix:      g.shortestPrefix(),
+		Prefixes:    g.prefixes,
 	})
 	if err != nil {
 		return // GPU unavailable, CPU workers continue
@@ -216,14 +202,14 @@ func (g *Generator) gpuWorker(ctx context.Context, totalChecked *atomic.Uint64, 
 		totalChecked.Add(result.Checked)
 		counter += result.Checked
 
-		if result.Found {
+		for _, match := range result.Matches {
 			// Restore original template before mutating for verification,
 			// keeping it aligned with the GPU kernel's baked-in template.
 			i2pCand.Dest.Raw = origRaw
-			i2pCand.Dest.SetCounter(result.MatchCounter)
+			i2pCand.Dest.SetCounter(match)
 			addr := i2pCand.FullAddress()
 			if !g.matchesAny(addr) {
-				continue // false positive from shorter GPU prefix
+				continue // the GPU only compares the first 64 bits
 			}
 			// Clone so continued mutations don't corrupt the sent result
 			snapshot := i2pCand.Clone()

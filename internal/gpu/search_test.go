@@ -3,7 +3,9 @@ package gpu
 import (
 	"crypto/sha256"
 	"encoding/binary"
+	"maps"
 	"math/rand"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -90,7 +92,7 @@ func TestPrecomputeMatchesSHA256(t *testing.T) {
 	rng := rand.New(rand.NewSource(1))
 	for i := 0; i < 20; i++ {
 		tmpl, hash := randomTemplate(rng)
-		s, err := newSearch(tmpl, "")
+		s, err := newSearch(tmpl, []string{""})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -119,7 +121,7 @@ func TestPrefixTarget(t *testing.T) {
 		{"7777777", [2]uint32{0xffffffff, 0xe0000000}, [2]uint32{0xffffffff, 0xe0000000}},
 		{strings.Repeat("7", 20), [2]uint32{0xffffffff, 0xffffffff}, [2]uint32{0xffffffff, 0xffffffff}},
 	} {
-		s, err := newSearch(tmpl, tc.prefix)
+		s, err := newSearch(tmpl, []string{tc.prefix})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -129,9 +131,55 @@ func TestPrefixTarget(t *testing.T) {
 			t.Errorf("prefix %q: want/mask %08x/%08x, expected %08x/%08x", tc.prefix, want, mask, tc.want, tc.mask)
 		}
 	}
-	if _, err := newSearch(tmpl, "a1"); err == nil {
+	if _, err := newSearch(tmpl, []string{"a1"}); err == nil {
 		t.Error("prefix with an invalid character was accepted")
 	}
+	if _, err := newSearch(tmpl, nil); err == nil {
+		t.Error("a search without a prefix was accepted")
+	}
+}
+
+func TestTargets(t *testing.T) {
+	// Shortest first, without repeats and without what a shorter prefix covers
+	targets, err := newTargets([]string{"storm", "ab", "abc", "storm", "cd", "stor7"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want []target
+	for _, prefix := range []string{"ab", "cd", "storm", "stor7"} {
+		tg, _ := newTarget(prefix)
+		want = append(want, tg)
+	}
+	if !slices.Equal(targets, want) {
+		t.Errorf("targets %08x, expected %08x", targets, want)
+	}
+
+	// Past 64 bits two prefixes can look the same
+	long := strings.Repeat("a", 13)
+	if targets, _ := newTargets([]string{long + "b", long + "c"}); len(targets) != 1 {
+		t.Errorf("%d targets for prefixes with the same first 64 bits", len(targets))
+	}
+
+	// The shortest are kept when there are too many
+	var many []string
+	for _, c := range b32Alphabet {
+		many = append(many, "aaa"+string(c), "bb"+string(c))
+	}
+	targets, _ = newTargets(many)
+	if len(targets) != maxTargets || targets[maxTargets-1].bits() != 15 {
+		t.Errorf("%d targets, the last of %d bits", len(targets), targets[len(targets)-1].bits())
+	}
+}
+
+// b32 returns the first n characters of the address with the given hash.
+func b32(h [32]byte, n int) string {
+	var sb strings.Builder
+	for i := 0; i < n; i++ {
+		bit := i * 5
+		v := (uint16(h[bit/8])<<8 | uint16(h[bit/8+1])) >> (11 - bit%8) & 31
+		sb.WriteByte(b32Alphabet[v])
+	}
+	return sb.String()
 }
 
 // The GPU must report a match in a batch exactly when one exists, and the
@@ -141,15 +189,6 @@ func TestGPUMatchesCPU(t *testing.T) {
 		t.Skip("no GPU device")
 	}
 	rng := rand.New(rand.NewSource(2))
-	b32 := func(h [32]byte, n int) string {
-		var sb strings.Builder
-		for i := 0; i < n; i++ {
-			bit := i * 5
-			v := (uint16(h[bit/8])<<8 | uint16(h[bit/8+1])) >> (11 - bit%8) & 31
-			sb.WriteByte(b32Alphabet[v])
-		}
-		return sb.String()
-	}
 
 	// Small batches straddling a change of the counter's high half
 	const batchSize, batches = 512, 40
@@ -162,7 +201,7 @@ func TestGPUMatchesCPU(t *testing.T) {
 			// Too rare to stumble on, so aim at a known hash
 			prefix = b32(hash(1<<32+0x123), len(prefix))
 		}
-		w, err := NewWorker(WorkerConfig{Template: tmpl, Prefix: prefix})
+		w, err := NewWorker(WorkerConfig{Template: tmpl, Prefixes: []string{prefix}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -179,16 +218,16 @@ func TestGPUMatchesCPU(t *testing.T) {
 			for c := counter; c < counter+res.Checked; c++ {
 				want = want || b32(hash(c), len(prefix)) == prefix
 			}
-			if res.Found != want {
-				t.Fatalf("prefix %q, batch at %#x: GPU found = %v, CPU found = %v", prefix, counter, res.Found, want)
+			if len(res.Matches) > 1 || (len(res.Matches) == 1) != want {
+				t.Fatalf("prefix %q, batch at %#x: GPU matches %#x, CPU found = %v", prefix, counter, res.Matches, want)
 			}
-			if res.Found {
+			for _, match := range res.Matches {
 				found++
-				if res.MatchCounter < counter || res.MatchCounter >= counter+res.Checked {
-					t.Fatalf("prefix %q: match %#x outside batch at %#x", prefix, res.MatchCounter, counter)
+				if match < counter || match >= counter+res.Checked {
+					t.Fatalf("prefix %q: match %#x outside batch at %#x", prefix, match, counter)
 				}
-				if got := b32(hash(res.MatchCounter), len(prefix)); got != prefix {
-					t.Fatalf("prefix %q: GPU match %#x has address %s", prefix, res.MatchCounter, got)
+				if got := b32(hash(match), len(prefix)); got != prefix {
+					t.Fatalf("prefix %q: GPU match %#x has address %s", prefix, match, got)
 				}
 			}
 			counter += res.Checked
@@ -200,13 +239,73 @@ func TestGPUMatchesCPU(t *testing.T) {
 	}
 }
 
+// With several prefixes the GPU must report a match for each one that has a
+// match in the batch, however many matches the others have.
+func TestGPUSeveralPrefixes(t *testing.T) {
+	if !Available() {
+		t.Skip("no GPU device")
+	}
+	rng := rand.New(rand.NewSource(4))
+
+	// A batch has about 64 matches of "zz" and 2 of "qqq"
+	const batchSize, rounds = 1 << 16, 8
+	const rareAt = uint64(5<<32 + 3*batchSize + 0x123)
+
+	for i := 0; i < rounds; i++ {
+		tmpl, hash := randomTemplate(rng)
+		rare := b32(hash(rareAt), 7)
+		prefixes := []string{"zz", rare, "qqq", "zzz"} // the GPU leaves "zzz" to "zz"
+		w, err := NewWorker(WorkerConfig{Template: tmpl, Prefixes: prefixes})
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.size, w.fixedSize = batchSize, true
+
+		// The batch before the rare match, then the one that has it
+		for counter := rareAt&^(batchSize-1) - batchSize; counter < rareAt; counter += batchSize {
+			res, err := w.RunBatch(counter)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := make(map[string]bool)
+			for c := counter; c < counter+res.Checked; c++ {
+				addr := b32(hash(c), 7)
+				for _, p := range prefixes[:3] {
+					if strings.HasPrefix(addr, p) {
+						want[p] = true
+					}
+				}
+			}
+			got := make(map[string]bool)
+			for _, match := range res.Matches {
+				if match < counter || match >= counter+res.Checked {
+					t.Fatalf("match %#x outside batch at %#x", match, counter)
+				}
+				addr := b32(hash(match), 7)
+				i := slices.IndexFunc(prefixes, func(p string) bool { return strings.HasPrefix(addr, p) })
+				if i < 0 || got[prefixes[i]] {
+					t.Fatalf("batch at %#x: match %#x has address %s, among matches %#x", counter, match, addr, res.Matches)
+				}
+				got[prefixes[i]] = true
+			}
+			if !maps.Equal(got, want) {
+				t.Fatalf("batch at %#x: GPU matched %v, CPU matched %v", counter, got, want)
+			}
+			if rareAt < counter+res.Checked && !slices.Contains(res.Matches, rareAt) {
+				t.Fatalf("batch at %#x: matches %#x without the rare one at %#x", counter, res.Matches, rareAt)
+			}
+		}
+		w.Close()
+	}
+}
+
 // Run with -run GPUSpeed -v to print the search speed of the default device.
 func TestGPUSpeed(t *testing.T) {
 	if !Available() || !testing.Verbose() {
 		t.Skip("needs a GPU device and -v")
 	}
 	tmpl, _ := randomTemplate(rand.New(rand.NewSource(3)))
-	w, err := NewWorker(WorkerConfig{Template: tmpl, Prefix: "zzzzzzzzzzzz"})
+	w, err := NewWorker(WorkerConfig{Template: tmpl, Prefixes: []string{"zzzzzzzzzzzz"}})
 	if err != nil {
 		t.Fatal(err)
 	}

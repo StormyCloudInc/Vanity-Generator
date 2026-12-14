@@ -11,19 +11,23 @@ int metalAvailable(void);
 char** metalListDevices(int* count);
 
 // Number of 32-bit words in the parameter buffer passed with every batch.
-#define METAL_PARAM_WORDS 52
+#define METAL_PARAM_WORDS 176
+
+// Number of 32-bit words in the result buffer: a found flag and the matching
+// nonce for each prefix the kernel can look for.
+#define METAL_RESULT_WORDS 64
 
 // Creates a new Metal compute worker. Returns an opaque handle, or NULL on failure.
 // source: Metal Shading Language source defining the kernel "vanity_search",
-//   which takes the parameter buffer (buffer 0) and a two-word result buffer
-//   (buffer 1: found flag, matching nonce)
+//   which takes the parameter buffer (buffer 0) and the result buffer
+//   (buffer 1)
 void* metalNewWorker(int deviceIndex, const char* source);
 
 // Runs count kernel threads with the given METAL_PARAM_WORDS parameters.
-// Sets *found to nonzero if a thread matched and *nonce to its nonce.
+// Copies the METAL_RESULT_WORDS of the result buffer to out.
 // Returns 1 on success, 0 on error.
 int metalRunBatch(void* handle, const unsigned int* params, unsigned int count,
-                  unsigned int* found, unsigned int* nonce);
+                  unsigned int* out);
 
 // Releases all GPU resources.
 void metalFreeWorker(void* handle);

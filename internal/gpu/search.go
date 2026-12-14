@@ -1,8 +1,10 @@
 package gpu
 
 import (
+	"errors"
 	"fmt"
 	"math/bits"
+	"slices"
 	"strings"
 )
 
@@ -20,8 +22,8 @@ import (
 //
 // The last block is also the same for every destination of one key type, so
 // its constants are written into the kernel source and that source stays the
-// same from search to search. Everything else goes into the parameter buffer
-// passed with every dispatch.
+// same from search to search, but for the number of prefixes it looks for.
+// Everything else goes into the parameter buffer passed with every dispatch.
 
 const b32Alphabet = "abcdefghijklmnopqrstuvwxyz234567"
 
@@ -29,6 +31,13 @@ const b32Alphabet = "abcdefghijklmnopqrstuvwxyz234567"
 // Starting a thread costs about as much as a hash on some GPUs, so each one
 // is given a run of them. A power of two.
 const hashesPerThread = 64
+
+// maxTargets is how many prefixes the kernel can look for at once.
+const maxTargets = 32
+
+// resultLength is the size of the result buffer in 32-bit words. Each prefix
+// has two: a found flag and the matching nonce.
+const resultLength = 2 * maxTargets
 
 // Layout of the parameter buffer, in 32-bit words. The first group follows
 // the counter's high half; the rest holds for the whole search.
@@ -46,9 +55,9 @@ const (
 	paramKW     = 24 // 13 words: round constant plus schedule word, rounds 8-20
 	paramW24    = 37 // 4 words: fixed parts of schedule words 24-27
 	paramW29    = 41 // 7 words: fixed parts of schedule words 29-35
-	paramTarget = 48 // 4 words: wanted bits and mask for hash word 0, then word 1
+	paramTarget = 48 // 4 words per prefix: wanted bits and mask for hash word 0, then word 1
 
-	paramsLength = 52
+	paramsLength = paramTarget + 4*maxTargets
 )
 
 var k256 = [64]uint32{
@@ -93,16 +102,88 @@ func round(st *[8]uint32, kw uint32) {
 
 // search holds everything about a GPU search that does not change with the counter.
 type search struct {
-	w      [21]uint32           // schedule of the first block up to word 20; words 6 and 7 are the counter
-	pre    [8]uint32            // state after rounds 0-5 of the first block
-	params [paramsLength]uint32 // parameter buffer with the search-wide part filled in
-	last   [16]uint32           // the last block
+	w       [21]uint32           // schedule of the first block up to word 20; words 6 and 7 are the counter
+	pre     [8]uint32            // state after rounds 0-5 of the first block
+	params  [paramsLength]uint32 // parameter buffer with the search-wide part filled in
+	last    [16]uint32           // the last block
+	targets int                  // number of prefixes in the parameter buffer
+}
+
+// target is a prefix as the kernel compares it: the wanted leading bits of
+// the two leading hash words, and a mask of the bits that count.
+type target struct {
+	want, mask [2]uint32
+}
+
+// newTarget converts a lowercase base32 prefix. Each character is 5 bits of
+// the hash, most significant first. Anything past 64 bits is left for the
+// caller to check.
+func newTarget(prefix string) (target, error) {
+	var t target
+	for i := 0; i < len(prefix); i++ {
+		v := strings.IndexByte(b32Alphabet, prefix[i])
+		if v < 0 {
+			return t, fmt.Errorf("invalid prefix character %q", prefix[i])
+		}
+		for b := 0; b < 5; b++ {
+			bit := i*5 + b
+			if bit >= 64 {
+				break
+			}
+			t.mask[bit/32] |= 1 << (31 - bit%32)
+			if v>>(4-b)&1 != 0 {
+				t.want[bit/32] |= 1 << (31 - bit%32)
+			}
+		}
+	}
+	return t, nil
+}
+
+func (t target) bits() int {
+	return bits.OnesCount32(t.mask[0]) + bits.OnesCount32(t.mask[1])
+}
+
+// covers reports whether every hash that matches u matches t as well.
+func (t target) covers(u target) bool {
+	return t.mask[0]&^u.mask[0] == 0 && t.mask[1]&^u.mask[1] == 0 &&
+		(t.want[0]^u.want[0])&t.mask[0] == 0 && (t.want[1]^u.want[1])&t.mask[1] == 0
+}
+
+// newTargets converts the prefixes of a search, shortest first. A prefix that
+// begins with another one is left out, as the shorter one finds its matches
+// too. So are the longest ones past maxTargets, which the GPU then does not
+// look for.
+func newTargets(prefixes []string) ([]target, error) {
+	if len(prefixes) == 0 {
+		return nil, errors.New("no prefix to search for")
+	}
+	all := make([]target, 0, len(prefixes))
+	for _, prefix := range prefixes {
+		t, err := newTarget(prefix)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, t)
+	}
+	slices.SortStableFunc(all, func(a, b target) int { return a.bits() - b.bits() })
+
+	var targets []target
+	for _, t := range all {
+		if len(targets) < maxTargets && !slices.ContainsFunc(targets, func(u target) bool { return u.covers(t) }) {
+			targets = append(targets, t)
+		}
+	}
+	return targets, nil
 }
 
 // newSearch prepares a search from a destination template (see
-// destination.SearchTemplate) and a lowercase base32 prefix.
-func newSearch(tmpl [40]uint32, prefix string) (*search, error) {
-	s := &search{}
+// destination.SearchTemplate) and lowercase base32 prefixes.
+func newSearch(tmpl [40]uint32, prefixes []string) (*search, error) {
+	targets, err := newTargets(prefixes)
+	if err != nil {
+		return nil, err
+	}
+	s := &search{targets: len(targets)}
 	p, w := &s.params, &s.w
 	copy(p[paramMid:paramMid+8], tmpl[:8])
 	copy(s.last[:], tmpl[24:40])
@@ -128,24 +209,8 @@ func newSearch(tmpl [40]uint32, prefix string) (*search, error) {
 		p[paramW29+t-29] = smallSigma0(w[t-15]) + w[t-16]
 	}
 
-	// Each character is 5 bits of the hash, most significant first. Anything
-	// past 64 bits is left for the caller to check.
-	for i := 0; i < len(prefix); i++ {
-		v := strings.IndexByte(b32Alphabet, prefix[i])
-		if v < 0 {
-			return nil, fmt.Errorf("invalid prefix character %q", prefix[i])
-		}
-		for b := 0; b < 5; b++ {
-			bit := i*5 + b
-			if bit >= 64 {
-				break
-			}
-			word := paramTarget + bit/32*2
-			p[word+1] |= 1 << (31 - bit%32)
-			if v>>(4-b)&1 != 0 {
-				p[word] |= 1 << (31 - bit%32)
-			}
-		}
+	for i, t := range targets {
+		copy(p[paramTarget+4*i:], []uint32{t.want[0], t.mask[0], t.want[1], t.mask[1]})
 	}
 	return s, nil
 }
@@ -182,12 +247,13 @@ func (s *search) batchParams(hi uint32) [paramsLength]uint32 {
 }
 
 // kernelBody returns the body of the search kernel for destinations ending in
-// the given last block, in the C subset shared by OpenCL C and the Metal
-// Shading Language. It expects `p` (the parameter buffer), `out` (two words:
-// found flag, matching nonce) and `gid` (thread index) in scope, and the
-// macros S0, S1, G0, G1, CH and MAJ. Thread gid checks hashesPerThread nonces
-// starting at p[paramNonce] + gid*hashesPerThread.
-func kernelBody(last [16]uint32) string {
+// the given last block and the given number of prefixes, in the C subset
+// shared by OpenCL C and the Metal Shading Language. It expects `p` (the
+// parameter buffer), `out` (the result buffer: a found flag and the matching
+// nonce for each prefix) and `gid` (thread index) in scope, and the macros S0,
+// S1, G0, G1, CH and MAJ. Thread gid checks hashesPerThread nonces starting at
+// p[paramNonce] + gid*hashesPerThread.
+func kernelBody(last [16]uint32, targets int) string {
 	var b strings.Builder
 
 	// Read each parameter once, ahead of the loop
@@ -252,9 +318,15 @@ func kernelBody(last [16]uint32) string {
 		emitRound(t, fmt.Sprintf("0x%08xu", k256[t]+w2[t]))
 	}
 
-	// Only the two leading hash words are compared
-	fmt.Fprintf(&loop, "        if (((((s0 + a) ^ %s) & %s) | (((s1 + b) ^ %s) & %s)) == 0u) { out[0] = 1u; out[1] = n; }\n",
-		param(paramTarget), param(paramTarget+1), param(paramTarget+2), param(paramTarget+3))
+	// Only the two leading hash words are compared. Threads that match the
+	// same prefix in one batch overwrite each other, but each prefix reports
+	// in its own place, so that a common one does not hide a rare one.
+	loop.WriteString("        uint h0 = s0 + a, h1 = s1 + b;\n")
+	for i := 0; i < targets; i++ {
+		t := paramTarget + 4*i
+		fmt.Fprintf(&loop, "        if ((((h0 ^ %s) & %s) | ((h1 ^ %s) & %s)) == 0u) { out[%d] = 1u; out[%d] = n; }\n",
+			param(t), param(t+1), param(t+2), param(t+3), 2*i, 2*i+1)
+	}
 
 	for i := 0; i < paramsLength; i++ {
 		if used[i] {

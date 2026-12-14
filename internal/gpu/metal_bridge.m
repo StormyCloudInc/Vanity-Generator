@@ -94,7 +94,7 @@ void* metalNewWorker(int deviceIndex, const char* source) {
         // Create buffers
         id<MTLBuffer> paramsBuf = [device newBufferWithLength:METAL_PARAM_WORDS * sizeof(uint32_t)
                                                       options:MTLResourceStorageModeShared];
-        id<MTLBuffer> outBuf = [device newBufferWithLength:2 * sizeof(uint32_t)
+        id<MTLBuffer> outBuf = [device newBufferWithLength:METAL_RESULT_WORDS * sizeof(uint32_t)
                                                    options:MTLResourceStorageModeShared];
         if (paramsBuf == nil || outBuf == nil) return NULL;
 
@@ -120,16 +120,15 @@ void* metalNewWorker(int deviceIndex, const char* source) {
 }
 
 int metalRunBatch(void* handle, const unsigned int* params, unsigned int count,
-                  unsigned int* found, unsigned int* nonce) {
+                  unsigned int* out) {
     @autoreleasepool {
         MetalWorker* worker = (MetalWorker*)handle;
         if (!worker) return 0;
 
         memcpy([worker->paramsBuf contents], params, METAL_PARAM_WORDS * sizeof(uint32_t));
 
-        // Reset the found flag
-        uint32_t* out = (uint32_t*)[worker->outBuf contents];
-        out[0] = 0;
+        // Reset the found flags
+        memset([worker->outBuf contents], 0, METAL_RESULT_WORDS * sizeof(uint32_t));
 
         // Create command buffer and encoder
         id<MTLCommandBuffer> cmdBuf = [worker->queue commandBuffer];
@@ -157,8 +156,7 @@ int metalRunBatch(void* handle, const unsigned int* params, unsigned int count,
         }
 
         // Read results
-        *found = out[0];
-        *nonce = out[1];
+        memcpy(out, [worker->outBuf contents], METAL_RESULT_WORDS * sizeof(uint32_t));
         return 1;
     }
 }

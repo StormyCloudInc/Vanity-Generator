@@ -17,7 +17,11 @@ package gpu
 #include <stdio.h>
 
 // Number of 32-bit words in the parameter buffer passed with every batch.
-#define OCL_PARAM_WORDS 52
+#define OCL_PARAM_WORDS 176
+
+// Number of 32-bit words in the result buffer: a found flag and the matching
+// nonce for each prefix the kernel can look for.
+#define OCL_RESULT_WORDS 64
 
 typedef struct {
     cl_context context;
@@ -220,7 +224,7 @@ void* oclNewWorker(int deviceIndex, const char* source) {
     cl_int err2;
     cl_mem paramsBuf = clCreateBuffer(ctx, CL_MEM_READ_ONLY,
                                       OCL_PARAM_WORDS * sizeof(cl_uint), NULL, &err);
-    cl_uint zero[2] = {0, 0};
+    cl_uint zero[OCL_RESULT_WORDS] = {0};
     cl_mem outBuf = clCreateBuffer(ctx, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR,
                                    sizeof(zero), zero, &err2);
     if (err != CL_SUCCESS || err2 != CL_SUCCESS) {
@@ -247,10 +251,10 @@ void* oclNewWorker(int deviceIndex, const char* source) {
 }
 
 // Runs count kernel threads with the given OCL_PARAM_WORDS parameters.
-// Sets *found to nonzero if a thread matched and *nonce to its nonce.
+// Copies the OCL_RESULT_WORDS of the result buffer to out.
 // Returns 1 on success, 0 on error.
 int oclRunBatch(void* handle, const unsigned int* params, unsigned int count,
-                unsigned int* found, unsigned int* nonce) {
+                unsigned int* out) {
     OpenCLWorker* w = (OpenCLWorker*)handle;
     if (!w) return 0;
 
@@ -258,10 +262,11 @@ int oclRunBatch(void* handle, const unsigned int* params, unsigned int count,
                                       OCL_PARAM_WORDS * sizeof(cl_uint), params, 0, NULL, NULL);
     if (err != CL_SUCCESS) return 0;
 
-    // Reset the found flag if the last batch set it
-    cl_uint out[2] = {0, 0};
+    // Reset the found flags if the last batch set one
+    const size_t outSize = OCL_RESULT_WORDS * sizeof(cl_uint);
     if (w->outDirty) {
-        err = clEnqueueWriteBuffer(w->queue, w->outBuf, CL_TRUE, 0, sizeof(out), out, 0, NULL, NULL);
+        cl_uint zero[OCL_RESULT_WORDS] = {0};
+        err = clEnqueueWriteBuffer(w->queue, w->outBuf, CL_TRUE, 0, outSize, zero, 0, NULL, NULL);
         if (err != CL_SUCCESS) return 0;
         w->outDirty = 0;
     }
@@ -272,12 +277,12 @@ int oclRunBatch(void* handle, const unsigned int* params, unsigned int count,
     if (err != CL_SUCCESS) return 0;
 
     // Read results; the blocking read waits for the kernel to finish
-    err = clEnqueueReadBuffer(w->queue, w->outBuf, CL_TRUE, 0, sizeof(out), out, 0, NULL, NULL);
+    err = clEnqueueReadBuffer(w->queue, w->outBuf, CL_TRUE, 0, outSize, out, 0, NULL, NULL);
     if (err != CL_SUCCESS) return 0;
 
-    w->outDirty = out[0] != 0;
-    *found = out[0];
-    *nonce = out[1];
+    for (int i = 0; i < OCL_RESULT_WORDS; i += 2) {
+        if (out[i] != 0) w->outDirty = 1;
+    }
     return 1;
 }
 
@@ -396,13 +401,11 @@ type openclWorker struct {
 	handle unsafe.Pointer
 }
 
-func (w *openclWorker) runBatch(params *[paramsLength]uint32, threads uint32) (bool, uint32, error) {
-	var found, nonce C.uint
-
-	if C.oclRunBatch(w.handle, (*C.uint)(unsafe.Pointer(&params[0])), C.uint(threads), &found, &nonce) == 0 {
-		return false, 0, fmt.Errorf("OpenCL kernel execution failed")
+func (w *openclWorker) runBatch(params *[paramsLength]uint32, threads uint32, out *[resultLength]uint32) error {
+	if C.oclRunBatch(w.handle, (*C.uint)(unsafe.Pointer(&params[0])), C.uint(threads), (*C.uint)(unsafe.Pointer(&out[0]))) == 0 {
+		return fmt.Errorf("OpenCL kernel execution failed")
 	}
-	return found != 0, uint32(nonce), nil
+	return nil
 }
 
 func (w *openclWorker) close() {

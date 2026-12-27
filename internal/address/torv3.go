@@ -16,6 +16,7 @@ import (
 	"golang.org/x/crypto/sha3"
 
 	"github.com/go-i2p/i2p-vanitygen/internal/destination"
+	"github.com/go-i2p/i2p-vanitygen/internal/gpu"
 )
 
 var onionEncoding = base32.StdEncoding.WithPadding(base32.NoPadding)
@@ -27,9 +28,8 @@ func (TorV3Scheme) Network() Network   { return NetworkTorV3 }
 func (TorV3Scheme) Suffix() string     { return ".onion" }
 func (TorV3Scheme) MaxPrefixLen() int  { return 56 }
 
-// SupportsGPU is false: the search is bound by curve arithmetic, which runs on
-// the CPU, and hashing candidates on a GPU does not speed it up.
-func (TorV3Scheme) SupportsGPU() bool { return false }
+// SupportsGPU reports whether Tor v3 GPU acceleration (OpenCL Ed25519) is available.
+func (TorV3Scheme) SupportsGPU() bool { return gpu.TorGPUAvailable() }
 
 func (TorV3Scheme) ValidatePrefix(prefix string) error {
 	if len(prefix) == 0 {
@@ -347,6 +347,11 @@ func (c *TorV3Candidate) SaveKeys(dir string) error {
 // PublicKeyBytes returns the current 32-byte public key.
 func (c *TorV3Candidate) PublicKeyBytes() []byte {
 	return c.point.Bytes()
+}
+
+// Point returns the current Ed25519 curve point.
+func (c *TorV3Candidate) Point() *edwards25519.Point {
+	return c.point
 }
 
 // Clone creates a deep copy of the candidate, preserving the current scalar/point

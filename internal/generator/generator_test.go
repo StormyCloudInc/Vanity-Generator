@@ -18,7 +18,7 @@ func (brokenGPU) SupportsGPU() bool { return true }
 const noDevice = 99
 
 func TestGPUFailureEndsSearch(t *testing.T) {
-	g := New(brokenGPU{}, []string{"zzzzzzzzzzzz"}, 0, true, noDevice)
+	g := New(brokenGPU{}, []string{"zzzzzzzzzzzz"}, address.MatchPrefix, 0, true, noDevice)
 	results, _ := g.Start(context.Background())
 	select {
 	case _, ok := <-results:
@@ -34,7 +34,7 @@ func TestGPUFailureEndsSearch(t *testing.T) {
 }
 
 func TestGPUFailureLeavesCPU(t *testing.T) {
-	g := New(brokenGPU{}, []string{"zzzzzzzzzzzz"}, 1, true, noDevice)
+	g := New(brokenGPU{}, []string{"zzzzzzzzzzzz"}, address.MatchPrefix, 1, true, noDevice)
 	results, stats := g.Start(context.Background())
 	deadline := time.After(20 * time.Second)
 	var checked uint64
@@ -57,7 +57,7 @@ func TestGPUFailureLeavesCPU(t *testing.T) {
 }
 
 func TestNoGPUError(t *testing.T) {
-	g := New(address.TorV3Scheme{}, []string{"a"}, 1, false, 0)
+	g := New(address.TorV3Scheme{}, []string{"a"}, address.MatchPrefix, 1, false, 0)
 	results, _ := g.Start(context.Background())
 	<-results
 	g.Stop()
@@ -89,7 +89,7 @@ func TestGeneratorMatchModes(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 
-			gen := NewWithOptions(tc.scheme, []string{tc.pattern}, tc.mode, 2, false, nil)
+			gen := New(tc.scheme, []string{tc.pattern}, tc.mode, 2, false, 0)
 			resCh, _ := gen.Start(ctx)
 
 			select {
@@ -106,5 +106,17 @@ func TestGeneratorMatchModes(t *testing.T) {
 				t.Fatalf("timed out waiting for %s match", tc.name)
 			}
 		})
+	}
+}
+
+// The GPU only looks at the start of addresses and must stay out of other
+// searches, whatever the settings say.
+func TestGPUOnlyForPrefixes(t *testing.T) {
+	for _, mode := range []address.MatchMode{address.MatchSuffix, address.MatchContains} {
+		g := New(brokenGPU{}, []string{"zzzzzzzzzzad"}, mode, 0, true, noDevice)
+		results, _ := g.Start(context.Background())
+		if _, ok := <-results; ok || g.GPUError() != nil {
+			t.Errorf("%v: result %t, GPU error %v; want no worker at all", mode, ok, g.GPUError())
+		}
 	}
 }

@@ -1,7 +1,6 @@
 package address
 
 import (
-	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha512"
@@ -21,7 +20,7 @@ import (
 	"github.com/go-i2p/i2p-vanitygen/internal/gpu"
 )
 
-var onionEncoding = base32.StdEncoding.WithPadding(base32.NoPadding)
+var onionEncoding = base32.NewEncoding("abcdefghijklmnopqrstuvwxyz234567").WithPadding(base32.NoPadding)
 
 // TorV3Scheme implements Scheme for Tor v3 .onion addresses.
 type TorV3Scheme struct{}
@@ -29,6 +28,10 @@ type TorV3Scheme struct{}
 func (TorV3Scheme) Network() Network   { return NetworkTorV3 }
 func (TorV3Scheme) Suffix() string     { return ".onion" }
 func (TorV3Scheme) MaxPrefixLen() int  { return 56 }
+
+// Endings follows from the version, 3, in the last byte of the address. Before
+// its 8 bits, the last two characters have room for 2 bits of the checksum.
+func (TorV3Scheme) Endings() []string { return []string{"ad", "id", "qd", "yd"} }
 
 // SupportsGPU reports whether Tor v3 GPU acceleration (OpenCL Ed25519) is available.
 func (TorV3Scheme) SupportsGPU() bool { return gpu.TorGPUAvailable() }
@@ -132,7 +135,7 @@ func (c *TorV3Candidate) Address() string {
 	payload[33] = checksum[1]
 	payload[34] = 0x03 // version
 
-	return strings.ToLower(onionEncoding.EncodeToString(payload[:]))
+	return onionEncoding.EncodeToString(payload[:])
 }
 
 // FullAddress returns the complete .onion address.
@@ -167,20 +170,24 @@ const TorV3BatchSize = 512
 // base32 stream) and the checksum.
 const maxFastPrefix = 49
 
+// torV3ContainsLen is how many characters of the address a MatchContains search
+// looks at: those of the first 30 bytes of the public key, for the same reason.
+const torV3ContainsLen = 48
+
 // TorV3Searcher walks consecutive keys from a candidate, checking each against
-// a set of prefixes.
+// a set of patterns.
 //
 // Turning a curve point into public key bytes needs a field inversion, which
 // costs far more than stepping to the next point. The searcher steps through a
 // whole batch first and then inverts all of the points' Z coordinates with a
 // single inversion (Montgomery's trick).
 type TorV3Searcher struct {
-	cand       *TorV3Candidate
-	prefixes   []string
-	patBytes   [][]byte
-	mode       MatchMode
-	fast       []destination.PrefixBits // prefixes cut to maxFastPrefix characters
-	sha3Hasher hash.Hash                // reused for Suffix checksums (zero alloc)
+	cand     *TorV3Candidate
+	patterns []string
+	mode     MatchMode
+	fast     []destination.PrefixBits // for MatchPrefix: patterns cut to maxFastPrefix characters
+	match    func(addr []byte) bool   // for the other modes
+	checksum hash.Hash                // for MatchSuffix, reused for every key
 
 	batchScalar *edwards25519.Scalar // scalar = TorV3BatchSize
 
@@ -189,30 +196,17 @@ type TorV3Searcher struct {
 	hits          []int
 }
 
-// NewSearcher prepares a prefix search from c's current key for any of the given
-// lowercase prefixes. The searcher advances c as it goes.
-func (c *TorV3Candidate) NewSearcher(prefixes []string) *TorV3Searcher {
-	return c.NewSearcherWithMode(prefixes, MatchPrefix)
-}
-
-// NewSearcherWithMode prepares a search from c's current key using the given
-// MatchMode (prefix, suffix, or contains). The searcher advances c as it goes.
-func (c *TorV3Candidate) NewSearcherWithMode(patterns []string, mode MatchMode) *TorV3Searcher {
-	s := &TorV3Searcher{
-		cand:     c,
-		prefixes: patterns,
-		patBytes: make([][]byte, len(patterns)),
-		mode:     mode,
-	}
-	for i, p := range patterns {
-		s.patBytes[i] = []byte(p)
-	}
+// NewSearcher prepares a search from c's current key for any of the given
+// lowercase patterns. The searcher advances c as it goes.
+func (c *TorV3Candidate) NewSearcher(patterns []string, mode MatchMode) *TorV3Searcher {
+	s := &TorV3Searcher{cand: c, patterns: patterns, mode: mode}
 	if mode == MatchPrefix {
 		for _, p := range patterns {
 			s.fast = append(s.fast, destination.NewPrefixBits(p[:min(len(p), maxFastPrefix)]))
 		}
-	} else if mode == MatchSuffix {
-		s.sha3Hasher = sha3.New256()
+	} else {
+		s.match = mode.matcher(patterns)
+		s.checksum = sha3.New256()
 	}
 	var buf [32]byte
 	binary.LittleEndian.PutUint64(buf[:8], TorV3BatchSize)
@@ -220,55 +214,18 @@ func (c *TorV3Candidate) NewSearcherWithMode(patterns []string, mode MatchMode) 
 	return s
 }
 
-const b32Lower = "abcdefghijklmnopqrstuvwxyz234567"
-
-// b32Encode35 encodes 35 bytes into 56 lowercase base32 chars with zero allocations.
-func b32Encode35(dst *[56]byte, src *[35]byte) {
-	for i, j := 0, 0; i < 35; i, j = i+5, j+8 {
-		b0, b1, b2, b3, b4 := src[i], src[i+1], src[i+2], src[i+3], src[i+4]
-		dst[j] = b32Lower[b0>>3]
-		dst[j+1] = b32Lower[((b0&0x07)<<2)|(b1>>6)]
-		dst[j+2] = b32Lower[(b1>>1)&0x1f]
-		dst[j+3] = b32Lower[((b1&0x01)<<4)|(b2>>4)]
-		dst[j+4] = b32Lower[((b2&0x0f)<<1)|(b3>>7)]
-		dst[j+5] = b32Lower[(b3>>2)&0x1f]
-		dst[j+6] = b32Lower[((b3&0x03)<<3)|(b4>>5)]
-		dst[j+7] = b32Lower[b4&0x1f]
-	}
-}
-
-// b32Encode30 encodes the first 30 bytes of a public key into 48 lowercase base32
-// chars with zero allocations (no x sign bit or SHA3 checksum needed).
-func b32Encode30(dst *[48]byte, src []byte) {
-	for i, j := 0, 0; i < 30; i, j = i+5, j+8 {
-		b0, b1, b2, b3, b4 := src[i], src[i+1], src[i+2], src[i+3], src[i+4]
-		dst[j] = b32Lower[b0>>3]
-		dst[j+1] = b32Lower[((b0&0x07)<<2)|(b1>>6)]
-		dst[j+2] = b32Lower[(b1>>1)&0x1f]
-		dst[j+3] = b32Lower[((b1&0x01)<<4)|(b2>>4)]
-		dst[j+4] = b32Lower[((b2&0x0f)<<1)|(b3>>7)]
-		dst[j+5] = b32Lower[(b3>>2)&0x1f]
-		dst[j+6] = b32Lower[((b3&0x03)<<3)|(b4>>5)]
-		dst[j+7] = b32Lower[b4&0x1f]
-	}
-}
-
-var onionChecksumPrefix = []byte(".onion checksum")
-var onionVersionByte = []byte{0x03}
-
 // Next checks the next TorV3BatchSize keys and advances the candidate past
-// them. It returns an independent candidate for each key whose address matches
-// one of the patterns according to the configured MatchMode.
+// them. It returns an independent candidate for each key whose address has one
+// of the patterns.
 func (s *TorV3Searcher) Next() []*TorV3Candidate {
 	c := s.cand
 	start := *c
 	startPoint, startScalar := *c.point, *c.scalar
-	needX := s.mode == MatchSuffix
 
 	// Step through the batch, recording each point before moving on
 	X, Y, Z, T := c.point.ExtendedCoordinates()
 	for i := 0; i < TorV3BatchSize; i++ {
-		if needX {
+		if s.mode == MatchSuffix {
 			s.x[i].Set(X)
 		}
 		s.y[i].Set(Y)
@@ -284,11 +241,9 @@ func (s *TorV3Searcher) Next() []*TorV3Candidate {
 	// Walk back, peeling one 1/Z off the inverted product at a time
 	s.hits = s.hits[:0]
 	var inv, zinv, x, y field.Element
-	var payload [35]byte
-	var b32Full [56]byte
-	var b32Fast [48]byte
-	var sumBuf [32]byte
-	payload[34] = 0x03
+	payload := [35]byte{34: 0x03}
+	var text [56]byte
+	var sum [32]byte
 	inv.Invert(&s.prod[TorV3BatchSize-1])
 	for i := TorV3BatchSize - 1; i >= 0; i-- {
 		if i > 0 {
@@ -297,47 +252,34 @@ func (s *TorV3Searcher) Next() []*TorV3Candidate {
 		} else {
 			zinv.Set(&inv)
 		}
+		// The public key is the affine y with x's sign in the top bit of the
+		// last byte, which only a suffix can reach
+		pub := y.Multiply(&s.y[i], &zinv).Bytes()
+		hit := false
 		switch s.mode {
 		case MatchPrefix:
-			// The public key is the affine y with x's sign in the top bit of the
-			// last byte, which no fast prefix reaches
-			pub := y.Multiply(&s.y[i], &zinv).Bytes()
 			for j := range s.fast {
 				if s.fast[j].Match(pub) {
-					s.hits = append(s.hits, i)
+					hit = true
 					break
 				}
 			}
 		case MatchContains:
-			// Zero-alloc fast path: check the first 48 base32 chars directly from y
-			// without computing x's sign bit or SHA3-256 checksum.
-			pub := y.Multiply(&s.y[i], &zinv).Bytes()
-			b32Encode30(&b32Fast, pub)
-			for _, pat := range s.patBytes {
-				if bytes.Contains(b32Fast[:], pat) {
-					s.hits = append(s.hits, i)
-					break
-				}
-			}
+			onionEncoding.Encode(text[:], pub[:30])
+			hit = s.match(text[:torV3ContainsLen])
 		case MatchSuffix:
-			pub := y.Multiply(&s.y[i], &zinv).Bytes()
-			x.Multiply(&s.x[i], &zinv)
-			pub[31] |= byte(x.IsNegative() << 7)
-			copy(payload[:32], pub)
-			s.sha3Hasher.Reset()
-			s.sha3Hasher.Write(onionChecksumPrefix)
-			s.sha3Hasher.Write(pub[:32])
-			s.sha3Hasher.Write(onionVersionByte)
-			sum := s.sha3Hasher.Sum(sumBuf[:0])
-			payload[32] = sum[0]
-			payload[33] = sum[1]
-			b32Encode35(&b32Full, &payload)
-			for _, pat := range s.patBytes {
-				if bytes.HasSuffix(b32Full[:], pat) {
-					s.hits = append(s.hits, i)
-					break
-				}
-			}
+			pub[31] |= byte(x.Multiply(&s.x[i], &zinv).IsNegative() << 7)
+			copy(payload[:], pub)
+			s.checksum.Reset()
+			s.checksum.Write(checksumPrefix)
+			s.checksum.Write(payload[:32])
+			s.checksum.Write(payload[34:])
+			copy(payload[32:34], s.checksum.Sum(sum[:0]))
+			onionEncoding.Encode(text[:], payload[:])
+			hit = s.match(text[:])
+		}
+		if hit {
+			s.hits = append(s.hits, i)
 		}
 	}
 
@@ -355,31 +297,14 @@ func (s *TorV3Searcher) Next() []*TorV3Candidate {
 		m.scalar = edwards25519.NewScalar().Set(&startScalar)
 		m.AdvanceBy(uint64(s.hits[k]))
 		addr := m.Address()
-		if matchPatterns(addr, s.prefixes, s.mode) {
-			matches = append(matches, &m)
+		for _, p := range s.patterns {
+			if s.mode.Index(addr, p) >= 0 {
+				matches = append(matches, &m)
+				break
+			}
 		}
 	}
 	return matches
-}
-
-func matchPatterns(addr string, patterns []string, mode MatchMode) bool {
-	for _, p := range patterns {
-		switch mode {
-		case MatchSuffix:
-			if strings.HasSuffix(addr, p) {
-				return true
-			}
-		case MatchContains:
-			if strings.Contains(addr, p) {
-				return true
-			}
-		default:
-			if strings.HasPrefix(addr, p) {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // The generator point in the form mixed addition wants: y+x, y-x and 2dxy.
@@ -497,11 +422,13 @@ func (c *TorV3Candidate) ExpandedPrivateKey() ed25519.PrivateKey {
 	return priv
 }
 
+var checksumPrefix = []byte(".onion checksum")
+
 // torV3Checksum computes the 2-byte checksum for a Tor v3 onion address.
 func torV3Checksum(pubkey []byte) [2]byte {
 	// SHA3-256(".onion checksum" | pubkey | version)
 	h := sha3.New256()
-	h.Write([]byte(".onion checksum"))
+	h.Write(checksumPrefix)
 	h.Write(pubkey[:32])
 	h.Write([]byte{0x03})
 	sum := h.Sum(nil)

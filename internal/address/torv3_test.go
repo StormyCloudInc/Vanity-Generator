@@ -354,7 +354,7 @@ func TestTorV3SearcherMatchesSequentialWalk(t *testing.T) {
 		t.Fatal("sequential walk found no matches; expected about 130")
 	}
 
-	s := c.NewSearcher(prefixes)
+	s := c.NewSearcher(prefixes, MatchPrefix)
 	var got []*TorV3Candidate
 	for i := 0; i < batches; i++ {
 		got = append(got, s.Next()...)
@@ -388,7 +388,7 @@ func BenchmarkTorV3Searcher(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	s := c.NewSearcher([]string{"zzzzzzzzzz"})
+	s := c.NewSearcher([]string{"zzzzzzzzzz"}, MatchPrefix)
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i += TorV3BatchSize {

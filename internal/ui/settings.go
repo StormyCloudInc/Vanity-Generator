@@ -8,6 +8,7 @@ import (
 // settings are the choices the window remembers from one run to the next.
 type settings struct {
 	network  address.Network
+	match    address.MatchMode
 	cores    int
 	useGPU   bool
 	endless  bool
@@ -21,6 +22,7 @@ type settings struct {
 func loadSettings(cfg *config.Config, maxCores int) settings {
 	set := settings{
 		network:  address.ParseNetwork(cfg.Network),
+		match:    address.ParseMatchMode(cfg.Match),
 		cores:    maxCores,
 		useGPU:   cfg.GPUEnabled == nil || *cfg.GPUEnabled,
 		endless:  cfg.Endless,
@@ -37,6 +39,7 @@ func loadSettings(cfg *config.Config, maxCores int) settings {
 // store writes the choices into the config.
 func (set settings) store(cfg *config.Config, maxCores int) {
 	cfg.Network = set.network.String()
+	cfg.Match = set.match.String()
 	cfg.Cores = set.cores
 	if set.cores >= maxCores {
 		cfg.Cores = 0 // every core, however many the machine has
@@ -56,6 +59,7 @@ func (s *state) settings(last settings) settings {
 	defer s.mu.Unlock()
 	set := settings{
 		network:  s.network,
+		match:    s.matchMode,
 		cores:    s.cores,
 		useGPU:   s.useGPU,
 		endless:  s.endless,

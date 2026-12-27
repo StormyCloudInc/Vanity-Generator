@@ -62,7 +62,7 @@ func TestGPUFailsBesideCPU(t *testing.T) {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.speeds["torv3/prefix/1/false"] == 0 || s.speeds[withGPU] != 0 {
+	if s.speeds["torv3/1/false"] == 0 || s.speeds[withGPU] != 0 {
 		t.Errorf("speeds %v, want one for the CPU alone", s.speeds)
 	}
 	if s.running || s.status != "Stopped" {

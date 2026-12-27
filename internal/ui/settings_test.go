@@ -28,8 +28,8 @@ func TestSettingsSurviveARestart(t *testing.T) {
 	const maxCores = 8
 	for _, want := range []settings{
 		{network: address.NetworkI2P, cores: 8, useGPU: true, sound: true},
-		{network: address.NetworkTorV3, cores: 3, useGPU: false, endless: true, sound: false},
-		{network: address.NetworkI2P, cores: 1, useGPU: false, endless: false, sound: true},
+		{network: address.NetworkTorV3, match: address.MatchSuffix, cores: 3, useGPU: false, endless: true, sound: false},
+		{network: address.NetworkI2P, match: address.MatchContains, cores: 1, useGPU: false, endless: false, sound: true},
 		{network: address.NetworkI2P, cores: 8, useGPU: true, sound: true, keysDir: "/Volumes/Stick/my keys"},
 		{network: address.NetworkTorV3, cores: 8, useGPU: true, sound: true, autoSave: true},
 	} {

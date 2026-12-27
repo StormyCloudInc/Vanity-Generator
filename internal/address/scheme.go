@@ -29,38 +29,6 @@ func ParseNetwork(s string) Network {
 	}
 }
 
-// MatchMode controls where in the address a pattern must appear.
-type MatchMode int
-
-const (
-	MatchPrefix MatchMode = iota
-	MatchSuffix
-	MatchContains
-)
-
-func (m MatchMode) String() string {
-	switch m {
-	case MatchSuffix:
-		return "suffix"
-	case MatchContains:
-		return "contains"
-	default:
-		return "prefix"
-	}
-}
-
-// ParseMatchMode converts a persisted or CLI string back to a MatchMode.
-func ParseMatchMode(s string) MatchMode {
-	switch s {
-	case "suffix":
-		return MatchSuffix
-	case "contains":
-		return MatchContains
-	default:
-		return MatchPrefix
-	}
-}
-
 // Candidate represents a generated keypair and its associated address.
 type Candidate interface {
 	// Address returns the base32 address without the network suffix.
@@ -78,6 +46,9 @@ type Scheme interface {
 	ValidatePrefix(prefix string) error
 	EstimateAttempts(prefixLen int) float64
 	MaxPrefixLen() int
+	// Endings lists what the addresses can end in, before the suffix. All are
+	// of the same length and as likely.
+	Endings() []string
 	NewCandidate() (Candidate, error)
 	SupportsGPU() bool
 }

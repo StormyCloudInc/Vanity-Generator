@@ -33,6 +33,8 @@ type options struct {
 	cli       bool
 	network   string
 	prefix    string
+	suffix    string
+	contains  string
 	cores     int
 	gpu       bool
 	gpuDevice int
@@ -49,6 +51,8 @@ func newFlags(stderr io.Writer) (*flag.FlagSet, *options) {
 	fs.BoolVar(&o.cli, "cli", false, "run without the window (any other option does the same)")
 	fs.StringVar(&o.network, "network", "i2p", "network to search: i2p or torv3")
 	fs.StringVar(&o.prefix, "prefix", "", "prefix to search for; several can be given, separated by commas or spaces")
+	fs.StringVar(&o.suffix, "suffix", "", "suffix to search for instead; addresses only end in a or q for i2p, and in ad, id, qd or yd for torv3")
+	fs.StringVar(&o.contains, "contains", "", "word to search for anywhere in the address instead")
 	fs.IntVar(&o.cores, "cores", runtime.NumCPU(), "number of CPU cores to use; 0 searches on the GPU alone")
 	fs.BoolVar(&o.gpu, "gpu", true, "use the GPU if there is one that can do the search")
 	fs.IntVar(&o.gpuDevice, "gpu-device", -1, "index of the GPU to use, as -list-gpus shows it; -1 takes the first one")
@@ -58,6 +62,8 @@ func newFlags(stderr io.Writer) (*flag.FlagSet, *options) {
 	fs.BoolVar(&o.version, "version", false, "print the version and exit")
 	fs.Usage = func() {
 		fmt.Fprintln(stderr, "Usage: vanitygenerator -prefix <prefix> [options]")
+		fmt.Fprintln(stderr, "       vanitygenerator -suffix <suffix> [options]")
+		fmt.Fprintln(stderr, "       vanitygenerator -contains <word> [options]")
 		fmt.Fprintln(stderr, "Without options the app opens its window.")
 		fmt.Fprintln(stderr)
 		fs.PrintDefaults()
@@ -125,13 +131,27 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return usage("unknown network %q (i2p or torv3)", o.network)
 	}
 
-	prefixes := address.ParsePrefixes(o.prefix)
-	if len(prefixes) == 0 {
-		return usage("no prefix given (for example -prefix hello)")
+	mode, text, given := address.MatchPrefix, o.prefix, 0
+	for m, t := range map[address.MatchMode]string{
+		address.MatchPrefix:   o.prefix,
+		address.MatchSuffix:   o.suffix,
+		address.MatchContains: o.contains,
+	} {
+		if t != "" {
+			mode, text = m, t
+			given++
+		}
 	}
-	for _, p := range prefixes {
-		if err := scheme.ValidatePrefix(p); err != nil {
-			return usage("invalid prefix %q: %v", p, err)
+	if given > 1 {
+		return usage("only one of -prefix, -suffix and -contains can be used at a time")
+	}
+	patterns := address.ParsePrefixes(text)
+	if len(patterns) == 0 {
+		return usage("no %s given (for example -prefix hello)", mode.Pattern())
+	}
+	for _, p := range patterns {
+		if err := address.ValidatePattern(scheme, p, mode); err != nil {
+			return usage("invalid %s %q: %v", mode.Pattern(), p, err)
 		}
 	}
 	if o.cores < 0 {
@@ -141,10 +161,11 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	// Pick the GPU. Not having one is only an error when it was asked for
 	// by index, or when it would be the only worker.
 	var device *gpu.Device
-	if o.gpuDevice >= 0 && !(o.gpu && scheme.SupportsGPU()) {
+	useGPU := o.gpu && address.SupportsGPU(scheme, mode)
+	if o.gpuDevice >= 0 && !useGPU {
 		return usage("-gpu-device needs a search that can use the GPU, with the GPU on")
 	}
-	if o.gpu && scheme.SupportsGPU() {
+	if useGPU {
 		devices, err := gpu.ListDevices()
 		if err != nil {
 			fmt.Fprintf(stderr, "listing GPUs: %v\n", err)
@@ -173,12 +194,19 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		workers += ", GPU " + device.Name
 		gpuIndex = device.Index
 	}
-	fmt.Fprintf(stderr, "Searching %s for %s with %s\n", scheme.Network(), strings.Join(prefixes, ", "), workers)
+	what := strings.Join(patterns, ", ")
+	switch mode {
+	case address.MatchSuffix:
+		what = "addresses ending in " + what
+	case address.MatchContains:
+		what = "addresses containing " + what
+	}
+	fmt.Fprintf(stderr, "Searching %s for %s with %s\n", scheme.Network(), what, workers)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	gen := generator.New(scheme, prefixes, o.cores, device != nil, gpuIndex)
+	gen := generator.New(scheme, patterns, mode, o.cores, device != nil, gpuIndex)
 	results, stats := gen.Start(ctx)
 	defer gen.Stop()
 

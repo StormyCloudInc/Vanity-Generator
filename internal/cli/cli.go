@@ -183,7 +183,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	defer gen.Stop()
 
 	status := newProgress(stderr)
-	found, failed := 0, false
+	found, failed, gpuFailed := 0, false, false
 search:
 	for {
 		select {
@@ -192,12 +192,21 @@ search:
 				stats = nil
 				continue
 			}
+			if err := gen.GPUError(); err != nil && !gpuFailed && o.cores > 0 {
+				gpuFailed = true
+				status.clear()
+				fmt.Fprintf(stderr, "warning: the GPU stopped, searching on the CPU only: %v\n", err)
+			}
 			status.update(st)
 		case res, ok := <-results:
 			status.clear()
 			if !ok && ctx.Err() == nil {
-				// Only workers that could not start end the search by themselves
-				fmt.Fprintln(stderr, "error: the search stopped: no worker could run")
+				// Only workers that have all failed end the search by themselves
+				if err := gen.GPUError(); err != nil {
+					fmt.Fprintf(stderr, "error: the search stopped: %v\n", err)
+				} else {
+					fmt.Fprintln(stderr, "error: the search stopped: no worker could run")
+				}
 				failed = true
 				break search
 			}

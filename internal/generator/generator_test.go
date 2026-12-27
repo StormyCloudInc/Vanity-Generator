@@ -1,0 +1,68 @@
+package generator
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/go-i2p/i2p-vanitygen/internal/address"
+)
+
+// brokenGPU is a scheme whose GPU search fails on every machine, together with
+// noDevice: either there is no such search or there is no such device.
+type brokenGPU struct{ address.TorV3Scheme }
+
+func (brokenGPU) SupportsGPU() bool { return true }
+
+const noDevice = 99
+
+func TestGPUFailureEndsSearch(t *testing.T) {
+	g := New(brokenGPU{}, []string{"zzzzzzzzzzzz"}, 0, true, noDevice)
+	results, _ := g.Start(context.Background())
+	select {
+	case _, ok := <-results:
+		if ok {
+			t.Fatal("got a result without any worker")
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("the search goes on without any worker")
+	}
+	if g.GPUError() == nil {
+		t.Error("the search ended without a reason")
+	}
+}
+
+func TestGPUFailureLeavesCPU(t *testing.T) {
+	g := New(brokenGPU{}, []string{"zzzzzzzzzzzz"}, 1, true, noDevice)
+	results, stats := g.Start(context.Background())
+	deadline := time.After(20 * time.Second)
+	var checked uint64
+	for more := 0; more < 2; {
+		select {
+		case <-results:
+			t.Fatal("the search ended although a CPU worker was left")
+		case st := <-stats:
+			if g.GPUError() != nil && st.Checked > checked {
+				more++
+			}
+			checked = st.Checked
+		case <-deadline:
+			t.Fatalf("GPU error %v, %d keys checked", g.GPUError(), checked)
+		}
+	}
+	g.Stop()
+	for range results {
+	}
+}
+
+func TestNoGPUError(t *testing.T) {
+	g := New(address.TorV3Scheme{}, []string{"a"}, 1, false, 0)
+	results, _ := g.Start(context.Background())
+	<-results
+	g.Stop()
+	for range results {
+	}
+	if err := g.GPUError(); err != nil {
+		t.Errorf("a search without the GPU reports a GPU error: %v", err)
+	}
+}

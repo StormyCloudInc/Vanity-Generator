@@ -68,6 +68,7 @@ type state struct {
 	gpuDevices   []gpu.Device
 	useGPU       bool
 	gpuDevice    int
+	gpuFailed    bool // the GPU stopped during the last search
 
 	// Measured keys/sec per search setup (see speedKey), persisted in the config
 	speeds map[string]float64
@@ -532,10 +533,10 @@ func (s *state) updateEstimate() {
 	// Prefer the speed this machine actually reached with the same setup
 	s.mu.Lock()
 	keysPerSec := s.speeds[s.speedKey()]
-	s.mu.Unlock()
 	if keysPerSec == 0 {
 		keysPerSec = s.defaultSpeed()
 	}
+	s.mu.Unlock()
 
 	// A search stops at its first match, so that is the wait to show. An
 	// endless search goes on, and the longest prefix is the last to turn up.
@@ -550,16 +551,20 @@ func (s *state) updateEstimate() {
 	s.mu.Unlock()
 }
 
+// gpuOn reports whether the GPU takes part in the search.
+func (s *state) gpuOn() bool {
+	return s.useGPU && s.gpuAvailable && s.scheme.SupportsGPU() && !s.gpuFailed
+}
+
 // speedKey identifies a search setup for remembering its measured speed.
 func (s *state) speedKey() string {
-	gpuOn := s.useGPU && s.gpuAvailable && s.scheme.SupportsGPU()
-	return fmt.Sprintf("%s/%d/%t", s.scheme.Network(), s.cores, gpuOn)
+	return fmt.Sprintf("%s/%d/%t", s.scheme.Network(), s.cores, s.gpuOn())
 }
 
 // defaultSpeed guesses keys/sec for a setup that has not been measured yet.
 // The figures come from an Apple M4 (4 performance + 6 efficiency cores).
 func (s *state) defaultSpeed() float64 {
-	gpuOn := s.useGPU && s.gpuAvailable && s.scheme.SupportsGPU()
+	gpuOn := s.gpuOn()
 	cores := float64(s.cores)
 	switch s.scheme.Network() {
 	case address.NetworkTorV3:
@@ -598,8 +603,10 @@ func (s *state) start(w *app.Window) {
 	s.results = nil
 	s.lastResult = nil
 	s.saved = false
+	s.gpuFailed = false // it gets another chance
 	s.matchPrefixes = append([]string(nil), s.prefixes...)
 	s.mu.Unlock()
+	s.updateEstimate()
 
 	// s.gpuDevice is a position in the filtered device list; the generator
 	// needs the backend's raw device index.
@@ -623,13 +630,25 @@ func (s *state) start(w *app.Window) {
 	resultCh, statsCh := gen.Start(ctx)
 
 	go func() {
+		// The speed is an average over the last 2 seconds
+		settledAt := 2 * time.Second
+		gpuFailed := false
 		for stats := range statsCh {
 			s.mu.Lock()
+			if err := gen.GPUError(); err != nil && !gpuFailed && s.gen == gen && s.running {
+				gpuFailed = true
+				s.gpuFailed = true
+				s.status = "Searching on the CPU only, the GPU stopped: " + err.Error()
+				// What comes next is the speed of another setup, once the
+				// average no longer includes the GPU
+				speedKey = s.speedKey()
+				settledAt = stats.Elapsed + 2*time.Second
+			}
 			s.speed = formatNumber(stats.KeysPerSec)
 			s.elapsed = formatDuration(stats.Elapsed)
 			s.checked = formatUint(stats.Checked)
 			// Once the average has settled, remember it for the estimate
-			settled := stats.Elapsed >= 2*time.Second && stats.KeysPerSec > 0
+			settled := stats.Elapsed >= settledAt && stats.KeysPerSec > 0
 			if settled {
 				s.speeds[speedKey] = stats.KeysPerSec
 			}
@@ -656,7 +675,24 @@ func (s *state) start(w *app.Window) {
 			}
 			w.Invalidate()
 		}
+		s.ended(ctx, gen.GPUError())
+		w.Invalidate()
 	}()
+}
+
+// ended handles the end of the search that ctx belongs to. Nothing is left to do
+// if it was stopped; it ends by itself only if all its workers have failed.
+func (s *state) ended(ctx context.Context, gpuErr error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ctx.Err() != nil {
+		return
+	}
+	s.running = false
+	s.status = "The search failed"
+	if gpuErr != nil {
+		s.status += ": " + gpuErr.Error()
+	}
 }
 
 // found adds a match to the results, first saving its keys if auto-save is
@@ -690,6 +726,9 @@ func (s *state) found(result generator.Result, network address.Network) (over bo
 		s.status = fmt.Sprintf("Limit reached — %d matches found", count)
 	} else {
 		s.status = fmt.Sprintf("Found %d match(es) in %s", count, formatDuration(result.Duration))
+		if s.gpuFailed && !over {
+			s.status += ", the GPU stopped"
+		}
 	}
 	switch {
 	case saveErr != nil:

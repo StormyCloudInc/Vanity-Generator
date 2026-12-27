@@ -13,6 +13,7 @@ Instead of accepting a randomly generated address, search for one that starts wi
 ## Features
 
 - **I2P + Tor v3** — generate vanity `.b32.i2p` and `.onion` addresses
+- **Prefix, suffix or anywhere** — search for how an address starts, how it ends, or a word in any place
 - **GPU acceleration** — Metal (macOS), OpenCL (Windows/Linux) for massively parallel key searching. Tor v3 needs OpenCL
 - **Parallel CPU generation** — uses all available CPU cores (~30M keys/sec per core for I2P, ~8M for Tor on an Apple M4)
 - **Real-time progress** — live speed, checked count, and estimated time to find a match
@@ -40,7 +41,7 @@ All binaries are code signed:
 
 1. Launch the application
 2. Select your network — **I2P** or **Tor v3**
-3. Enter your desired prefix (valid characters: `a-z`, `2-7` for I2P; `a-z`, `2-7` for Tor)
+3. Choose **Prefix**, **Suffix** or **Contains** (see [Suffixes and words](#suffixes-and-words)), and enter what to look for (valid characters: `a-z`, `2-7`)
 4. Adjust the CPU cores slider and enable GPU if available
 5. Click **Start search**
 6. When a match is found, click **Save keys** to export the private keys — or turn on **Save keys automatically** in the **⋯** menu and every match is saved as soon as it is found
@@ -98,9 +99,27 @@ Tor v3 is slower because every candidate needs an elliptic-curve operation rathe
 
 The app shows its own estimate under the prefix field. It starts from the figures above, then switches to the speed it measures on your machine once a search has run for a couple of seconds.
 
+### Suffixes and words
+
+**Suffix** looks at the end of the address. Only a few endings exist, because the last characters are mostly fixed:
+
+- **I2P** addresses end in `a` or `q`, so `alpha` is possible and `hello` is not
+- **Tor v3** addresses end in `ad`, `id`, `qd` or `yd`, so `squad` is possible and `hello` is not
+
+The app says so if a suffix cannot occur. One that can takes far fewer attempts than a prefix of the same length: 16 times fewer for I2P, 256 times fewer for Tor.
+
+**Contains** finds a word anywhere in the address (for Tor, in the first 48 of its 56 characters). There are more than 40 places it can be in, so it takes about that many times fewer attempts than a prefix.
+
+Both run on the CPU only, and each attempt takes longer than for a prefix. For I2P with a fast graphics card, a prefix can still turn up sooner than the same word anywhere. With all 10 cores of an Apple M4:
+
+| | I2P | Tor v3 |
+|---|---:|---:|
+| Suffix | 80M keys/sec | 18M keys/sec |
+| Contains | 65M keys/sec | 33M keys/sec |
+
 ### GPU requirements
 
-The GPU switch only appears when a compute device is detected at startup, and on macOS only for I2P.
+The GPU switch only appears for prefixes, and when a compute device is detected at startup. On macOS it only appears for I2P.
 
 - **macOS** — Metal, works out of the box on Apple Silicon.
 - **Windows** — OpenCL, provided by the NVIDIA/AMD/Intel graphics driver. No extra setup needed.
@@ -149,6 +168,10 @@ vanitygenerator -network torv3 -prefix storm -cores 4 -out keys
 # Keep collecting matches until stopped with Ctrl-C
 vanitygenerator -prefix storm -endless -out keys
 
+# Tor v3 address ending in "squad", or an I2P address with "storm" anywhere in it
+vanitygenerator -network torv3 -suffix squad
+vanitygenerator -contains storm
+
 # GPU only, leaving the CPU free
 vanitygenerator -prefix storm -cores 0
 ```
@@ -170,6 +193,8 @@ The keys are in the same formats the app saves: a `.dat` file for I2P and a hidd
 | Option | Meaning |
 |--------|---------|
 | `-prefix` | Prefix to search for; several can be given, separated by commas or spaces |
+| `-suffix` | Suffix to search for instead; only some are possible (see [Suffixes and words](#suffixes-and-words)) |
+| `-contains` | Word to search for anywhere in the address instead |
 | `-network` | `i2p` (default) or `torv3` |
 | `-cores` | Number of CPU cores to use (default: all); `0` searches on the GPU alone |
 | `-gpu` | Use the GPU if there is one that can do the search (default on; `-gpu=false` turns it off) |
@@ -253,6 +278,7 @@ A Tor v3 onion address is the base32 encoding of an Ed25519 public key followed 
 The app remembers its settings and saves them as soon as you change one:
 
 - **Network** — last selected network (I2P or Tor)
+- **Prefix, Suffix or Contains** — what was last searched for
 - **CPU cores** — how many cores to search with
 - **GPU** — whether GPU acceleration is on
 - **Keep searching after a match** and **Play sound on match**

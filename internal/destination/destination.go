@@ -8,7 +8,6 @@ import (
 	"encoding/base32"
 	"encoding/binary"
 	"fmt"
-	"hash"
 	"os"
 	"strings"
 )
@@ -150,23 +149,15 @@ func (d *Destination) midstate() []byte {
 // two SHA-256 blocks.
 type Searcher struct {
 	dest     *Destination
-	state    []byte
-	h        hash.Hash
-	restore  encoding.BinaryUnmarshaler
-	sum      [sha256.Size]byte
+	hash     searchHash
 	prefixes []PrefixBits
 }
 
 // NewSearcher prepares a search of d for any of the given lowercase prefixes.
 // The bytes of d outside the counter must not change while it is in use.
 func (d *Destination) NewSearcher(prefixes []string) *Searcher {
-	h := sha256.New()
-	s := &Searcher{
-		dest:    d,
-		state:   d.midstate(),
-		h:       h,
-		restore: h.(encoding.BinaryUnmarshaler),
-	}
+	s := &Searcher{dest: d}
+	s.hash.init(d)
 	for _, p := range prefixes {
 		s.prefixes = append(s.prefixes, NewPrefixBits(p))
 	}
@@ -177,11 +168,7 @@ func (d *Destination) NewSearcher(prefixes []string) *Searcher {
 // starts with one of the prefixes.
 func (s *Searcher) Check(counter uint64) bool {
 	s.dest.SetCounter(counter)
-	if err := s.restore.UnmarshalBinary(s.state); err != nil {
-		panic("destination: restoring SHA-256 state: " + err.Error())
-	}
-	s.h.Write(s.dest.Raw[tailOffset:])
-	sum := s.h.Sum(s.sum[:0])
+	sum := s.hash.digest(s.dest, counter)
 	for i := range s.prefixes {
 		if s.prefixes[i].Match(sum) {
 			return true

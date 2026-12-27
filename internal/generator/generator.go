@@ -274,12 +274,12 @@ func (g *Generator) torGPUWorker(ctx context.Context, totalChecked *atomic.Uint6
 			return
 		}
 		totalChecked.Add(res.Checked)
-		if res.Found {
+		for _, offset := range res.Matches {
 			matched := cand.Clone()
-			matched.AdvanceBy(res.MatchOffset)
+			matched.AdvanceBy(offset)
 			addr := matched.FullAddress()
 			if !g.matchesAny(addr) {
-				continue
+				continue // the GPU does not compare the end of very long prefixes
 			}
 			sendResult(ctx, resultCh, Result{
 				Candidate: matched,
@@ -366,11 +366,16 @@ func (g *Generator) torV3Worker(ctx context.Context, workerID int, totalChecked 
 	}
 	search := cand.NewSearcher(g.prefixes)
 
-	for {
+	for batch := 1; ; batch++ {
 		select {
 		case <-ctx.Done():
 			return
 		default:
+		}
+
+		// Step aside for the goroutine that feeds the GPU, as in i2pWorker
+		if batch%4 == 0 {
+			runtime.Gosched()
 		}
 
 		matches := search.Next()

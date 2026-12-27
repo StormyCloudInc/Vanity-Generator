@@ -6,23 +6,29 @@ package gpu
 #cgo linux LDFLAGS: -lOpenCL
 #cgo windows LDFLAGS: -lOpenCL
 
-#ifdef __APPLE__
-#include <OpenCL/cl.h>
-#else
 #include "clheaders/CL/cl.h"
-#endif
+#include "opencl_wait.h"
 
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
 #include <stdio.h>
 
+// How many consecutive keys a thread checks per dispatch, and how far apart
+// the threads start. Each thread walks on from its own start, so the distance
+// must be more than it can ever cover: this one takes centuries.
+#define TOR_KEYS_PER_DISPATCH 32
+#define TOR_STRIDE_BITS 48
+
+#define TOR_STR2(x) #x
+#define TOR_STR(x) TOR_STR2(x)
+
 // OpenCL Ed25519 (ref10 radix-2^25.5) + Montgomery batch inversion Tor v3 vanity kernel.
 // Each thread maintains a persistent extended point (X, Y, Z, T) in VRAM and checks
 // TOR_BATCH consecutive keys per dispatch using a single field inversion.
 static const char* torKernelSource =
-"#define TOR_BATCH 32\n"
-"#define TOR_STRIDE (1UL << 32)\n"
+"#define TOR_BATCH " TOR_STR(TOR_KEYS_PER_DISPATCH) "\n"
+"#define TOR_STRIDE (1UL << " TOR_STR(TOR_STRIDE_BITS) ")\n"
 "\n"
 "typedef struct { int v[10]; } fe;\n"
 "\n"
@@ -149,12 +155,6 @@ static const char* torKernelSource =
 "    fe_mul(Z, &f, &g);\n"
 "}\n"
 "\n"
-"__constant uchar B32L[32] = {\n"
-"    'a','b','c','d','e','f','g','h','i','j','k','l','m',\n"
-"    'n','o','p','q','r','s','t','u','v','w','x','y','z',\n"
-"    '2','3','4','5','6','7'\n"
-"};\n"
-"\n"
 "__kernel void tor_vanity_search(\n"
 "    __global int* state_buf,\n"
 "    __global int* scratch_y,\n"
@@ -163,19 +163,14 @@ static const char* torKernelSource =
 "    __constant const int* gen_precomp,\n"
 "    const uint num_threads,\n"
 "    const ulong batch_base,\n"
-"    const uint contains_mode,\n"
 "    const uint num_prefixes,\n"
 "    __constant const uint* want_words,\n"
 "    __constant const uint* mask_words,\n"
 "    __constant const uint* prefix_words,\n"
-"    __constant const uchar* pat_bytes,\n"
-"    __constant const uint* pat_offsets,\n"
-"    __constant const uint* pat_lens,\n"
-"    __global int* match_found,\n"
+"    volatile __global int* match_found,\n"
 "    __global ulong* match_offset\n"
 ") {\n"
 "    uint gid = (uint)get_global_id(0);\n"
-"    if (gid >= num_threads || *match_found != 0) return;\n"
 "\n"
 "    fe ypx, ymx, xy2d;\n"
 "    for (int k = 0; k < 10; k++) {\n"
@@ -242,54 +237,22 @@ static const char* torKernelSource =
 "        uchar pub[32];\n"
 "        fe_tobytes(pub, &aff_y);\n"
 "\n"
-"        int matched = 0;\n"
-"        if (!contains_mode) {\n"
-"            uint w0 = ((uint)pub[0]<<24)|((uint)pub[1]<<16)|((uint)pub[2]<<8)|(uint)pub[3];\n"
-"            for (uint p = 0; p < num_prefixes; p++) {\n"
-"                uint off = p * 8;\n"
-"                if ((w0 & mask_words[off]) != want_words[off]) continue;\n"
-"                uint nw = prefix_words[p];\n"
-"                int ok = 1;\n"
-"                for (uint k = 1; k < nw; k++) {\n"
-"                    uint wk = ((uint)pub[k*4]<<24)|((uint)pub[k*4+1]<<16)|((uint)pub[k*4+2]<<8)|(uint)pub[k*4+3];\n"
-"                    if ((wk & mask_words[off + k]) != want_words[off + k]) { ok = 0; break; }\n"
-"                }\n"
-"                if (ok) { matched = 1; break; }\n"
+"        // Each prefix reports in its own place, so that the many matches of\n"
+"        // a common one do not hide a rare one. Threads never stop early: the\n"
+"        // offsets rely on all of them having walked equally far.\n"
+"        uint w0 = ((uint)pub[0]<<24)|((uint)pub[1]<<16)|((uint)pub[2]<<8)|(uint)pub[3];\n"
+"        for (uint p = 0; p < num_prefixes; p++) {\n"
+"            uint off = p * 8;\n"
+"            if ((w0 & mask_words[off]) != want_words[off]) continue;\n"
+"            uint nw = prefix_words[p];\n"
+"            int ok = 1;\n"
+"            for (uint k = 1; k < nw; k++) {\n"
+"                uint wk = ((uint)pub[k*4]<<24)|((uint)pub[k*4+1]<<16)|((uint)pub[k*4+2]<<8)|(uint)pub[k*4+3];\n"
+"                if ((wk & mask_words[off + k]) != want_words[off + k]) { ok = 0; break; }\n"
 "            }\n"
-"        } else {\n"
-"            uchar b32[48];\n"
-"            for (int bi = 0, bj = 0; bi < 30; bi += 5, bj += 8) {\n"
-"                uchar b0=pub[bi], b1=pub[bi+1], b2=pub[bi+2], b3=pub[bi+3], b4=pub[bi+4];\n"
-"                b32[bj]   = B32L[b0 >> 3];\n"
-"                b32[bj+1] = B32L[((b0 & 7) << 2) | (b1 >> 6)];\n"
-"                b32[bj+2] = B32L[(b1 >> 1) & 31];\n"
-"                b32[bj+3] = B32L[((b1 & 1) << 4) | (b2 >> 4)];\n"
-"                b32[bj+4] = B32L[((b2 & 15) << 1) | (b3 >> 7)];\n"
-"                b32[bj+5] = B32L[(b3 >> 2) & 31];\n"
-"                b32[bj+6] = B32L[((b3 & 3) << 3) | (b4 >> 5)];\n"
-"                b32[bj+7] = B32L[b4 & 31];\n"
+"            if (ok && atomic_cmpxchg(&match_found[p], 0, 1) == 0) {\n"
+"                match_offset[p] = (ulong)gid * TOR_STRIDE + batch_base + (ulong)i;\n"
 "            }\n"
-"            for (uint p = 0; p < num_prefixes && !matched; p++) {\n"
-"                uint poff = pat_offsets[p];\n"
-"                uint plen = pat_lens[p];\n"
-"                if (plen == 0 || plen > 48) continue;\n"
-"                uchar first = pat_bytes[poff];\n"
-"                for (uint pos = 0; pos <= 48 - plen; pos++) {\n"
-"                    if (b32[pos] != first) continue;\n"
-"                    int ok = 1;\n"
-"                    for (uint k = 1; k < plen; k++) {\n"
-"                        if (b32[pos + k] != pat_bytes[poff + k]) { ok = 0; break; }\n"
-"                    }\n"
-"                    if (ok) { matched = 1; break; }\n"
-"                }\n"
-"            }\n"
-"        }\n"
-"\n"
-"        if (matched) {\n"
-"            if (atomic_cmpxchg(match_found, 0, 1) == 0) {\n"
-"                *match_offset = (ulong)gid * TOR_STRIDE + batch_base + (ulong)i;\n"
-"            }\n"
-"            return;\n"
 "        }\n"
 "    }\n"
 "}\n";
@@ -297,181 +260,144 @@ static const char* torKernelSource =
 typedef struct {
     cl_context context;
     cl_command_queue queue;
-    cl_kernel kernel;
     cl_program program;
-    cl_mem stateBuf;
-    cl_mem scratchYBuf;
-    cl_mem scratchZBuf;
-    cl_mem scratchProdBuf;
-    cl_mem genBuf;
-    cl_mem wantBuf;
-    cl_mem maskBuf;
-    cl_mem wordsBuf;
-    cl_mem patBytesBuf;
-    cl_mem patOffsetsBuf;
-    cl_mem patLensBuf;
-    cl_mem matchFoundBuf;
-    cl_mem matchOffsetBuf;
-    cl_uint numThreads;
-    cl_ulong batchBase;
+    cl_kernel kernel;
+    cl_mem state;      // each thread's current point
+    cl_mem scratch[3]; // each thread's Y, Z and running product for every key of a dispatch
+    cl_mem gen;
+    cl_mem want, mask, words; // the prefixes
+    cl_mem found, offsets;    // per prefix: whether it matched, and at which offset
+    cl_uint numThreads, numPrefixes;
+    cl_ulong walked;       // keys each thread has checked so far
+    int foundDirty;        // a found flag may be set
+    double nsPerDispatch;  // how long a dispatch took in the last batch
 } OpenCLTorWorker;
 
 extern int oclDeviceCount(void);
 extern cl_device_id oclGetDevice(int index);
 
-void* oclNewTorWorker(int deviceIndex, int numThreads, const int* initStates, const int* genPrecomp,
-                      int containsMode, int numPrefixes,
-                      const unsigned int* wantWords, const unsigned int* maskWords, const unsigned int* prefixWords,
-                      const unsigned char* patBytes, int patBytesLen,
-                      const unsigned int* patOffsets, const unsigned int* patLens) {
-    if (deviceIndex < 0 || deviceIndex >= oclDeviceCount() || numThreads <= 0 || numPrefixes <= 0) return NULL;
-    cl_device_id dev = oclGetDevice(deviceIndex);
-    if (!dev) return NULL;
-
-    cl_int err;
-    cl_context ctx = clCreateContext(NULL, 1, &dev, NULL, NULL, &err);
-    if (err != CL_SUCCESS) return NULL;
-    cl_command_queue queue = clCreateCommandQueue(ctx, dev, 0, &err);
-    if (err != CL_SUCCESS) { clReleaseContext(ctx); return NULL; }
-
-    const char* src = torKernelSource;
-    size_t srcLen = strlen(torKernelSource);
-    cl_program prog = clCreateProgramWithSource(ctx, 1, &src, &srcLen, &err);
-    if (err != CL_SUCCESS) { clReleaseCommandQueue(queue); clReleaseContext(ctx); return NULL; }
-
-    err = clBuildProgram(prog, 1, &dev, NULL, NULL, NULL);
-    if (err != CL_SUCCESS) {
-        char log[8192];
-        clGetProgramBuildInfo(prog, dev, CL_PROGRAM_BUILD_LOG, sizeof(log), log, NULL);
-        fprintf(stderr, "OpenCL Tor build error: %s\n", log);
-        clReleaseProgram(prog);
-        clReleaseCommandQueue(queue);
-        clReleaseContext(ctx);
-        return NULL;
-    }
-
-    cl_kernel kern = clCreateKernel(prog, "tor_vanity_search", &err);
-    if (err != CL_SUCCESS) {
-        clReleaseProgram(prog);
-        clReleaseCommandQueue(queue);
-        clReleaseContext(ctx);
-        return NULL;
-    }
-
-    size_t stateBytes = (size_t)numThreads * 40 * sizeof(cl_int);
-    size_t scratchBytes = (size_t)numThreads * 32 * 10 * sizeof(cl_int);
-    cl_mem stateBuf = clCreateBuffer(ctx, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR, stateBytes, (void*)initStates, &err);
-    cl_mem scratchYBuf = clCreateBuffer(ctx, CL_MEM_READ_WRITE, scratchBytes, NULL, &err);
-    cl_mem scratchZBuf = clCreateBuffer(ctx, CL_MEM_READ_WRITE, scratchBytes, NULL, &err);
-    cl_mem scratchProdBuf = clCreateBuffer(ctx, CL_MEM_READ_WRITE, scratchBytes, NULL, &err);
-    cl_mem genBuf = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, 30 * sizeof(cl_int), (void*)genPrecomp, &err);
-    cl_mem wantBuf = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, (size_t)numPrefixes * 8 * sizeof(cl_uint), (void*)wantWords, &err);
-    cl_mem maskBuf = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, (size_t)numPrefixes * 8 * sizeof(cl_uint), (void*)maskWords, &err);
-    cl_mem wordsBuf = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, (size_t)numPrefixes * sizeof(cl_uint), (void*)prefixWords, &err);
-    if (patBytesLen < 1) patBytesLen = 1;
-    cl_mem patBytesBuf = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, (size_t)patBytesLen, (void*)patBytes, &err);
-    cl_mem patOffsetsBuf = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, (size_t)numPrefixes * sizeof(cl_uint), (void*)patOffsets, &err);
-    cl_mem patLensBuf = clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, (size_t)numPrefixes * sizeof(cl_uint), (void*)patLens, &err);
-
-    int zero = 0;
-    cl_ulong zeroOff = 0;
-    cl_mem matchFoundBuf = clCreateBuffer(ctx, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR, sizeof(int), &zero, &err);
-    cl_mem matchOffsetBuf = clCreateBuffer(ctx, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR, sizeof(cl_ulong), &zeroOff, &err);
-
-    cl_uint nt = (cl_uint)numThreads;
-    cl_uint cm = (cl_uint)containsMode;
-    cl_uint np = (cl_uint)numPrefixes;
-    clSetKernelArg(kern, 0, sizeof(cl_mem), &stateBuf);
-    clSetKernelArg(kern, 1, sizeof(cl_mem), &scratchYBuf);
-    clSetKernelArg(kern, 2, sizeof(cl_mem), &scratchZBuf);
-    clSetKernelArg(kern, 3, sizeof(cl_mem), &scratchProdBuf);
-    clSetKernelArg(kern, 4, sizeof(cl_mem), &genBuf);
-    clSetKernelArg(kern, 5, sizeof(cl_uint), &nt);
-    // arg 6 (batch_base) set per batch
-    clSetKernelArg(kern, 7, sizeof(cl_uint), &cm);
-    clSetKernelArg(kern, 8, sizeof(cl_uint), &np);
-    clSetKernelArg(kern, 9, sizeof(cl_mem), &wantBuf);
-    clSetKernelArg(kern, 10, sizeof(cl_mem), &maskBuf);
-    clSetKernelArg(kern, 11, sizeof(cl_mem), &wordsBuf);
-    clSetKernelArg(kern, 12, sizeof(cl_mem), &patBytesBuf);
-    clSetKernelArg(kern, 13, sizeof(cl_mem), &patOffsetsBuf);
-    clSetKernelArg(kern, 14, sizeof(cl_mem), &patLensBuf);
-    clSetKernelArg(kern, 15, sizeof(cl_mem), &matchFoundBuf);
-    clSetKernelArg(kern, 16, sizeof(cl_mem), &matchOffsetBuf);
-
-    OpenCLTorWorker* w = (OpenCLTorWorker*)calloc(1, sizeof(OpenCLTorWorker));
-    w->context = ctx;
-    w->queue = queue;
-    w->kernel = kern;
-    w->program = prog;
-    w->stateBuf = stateBuf;
-    w->scratchYBuf = scratchYBuf;
-    w->scratchZBuf = scratchZBuf;
-    w->scratchProdBuf = scratchProdBuf;
-    w->genBuf = genBuf;
-    w->wantBuf = wantBuf;
-    w->maskBuf = maskBuf;
-    w->wordsBuf = wordsBuf;
-    w->patBytesBuf = patBytesBuf;
-    w->patOffsetsBuf = patOffsetsBuf;
-    w->patLensBuf = patLensBuf;
-    w->matchFoundBuf = matchFoundBuf;
-    w->matchOffsetBuf = matchOffsetBuf;
-    w->numThreads = nt;
-    w->batchBase = 0;
-    return w;
-}
-
-uint64_t oclRunTorBatch(void* handle, int* matchFound, uint64_t* matchOffset) {
-    OpenCLTorWorker* w = (OpenCLTorWorker*)handle;
-    if (!w) return 0;
-
-    int zero = 0;
-    clEnqueueWriteBuffer(w->queue, w->matchFoundBuf, CL_TRUE, 0, sizeof(int), &zero, 0, NULL, NULL);
-
-    cl_ulong bb = w->batchBase;
-    clSetKernelArg(w->kernel, 6, sizeof(cl_ulong), &bb);
-
-    size_t globalSize = (size_t)w->numThreads;
-    cl_int err = clEnqueueNDRangeKernel(w->queue, w->kernel, 1, NULL, &globalSize, NULL, 0, NULL, NULL);
-    if (err != CL_SUCCESS) return 0;
-
-    clFinish(w->queue);
-
-    int mf = 0;
-    cl_ulong mo = 0;
-    clEnqueueReadBuffer(w->queue, w->matchFoundBuf, CL_TRUE, 0, sizeof(int), &mf, 0, NULL, NULL);
-    if (mf != 0) {
-        clEnqueueReadBuffer(w->queue, w->matchOffsetBuf, CL_TRUE, 0, sizeof(cl_ulong), &mo, 0, NULL, NULL);
-    }
-
-    w->batchBase += 32ULL;
-    *matchFound = mf;
-    *matchOffset = (uint64_t)mo;
-    return (uint64_t)w->numThreads * 32ULL;
-}
-
 void oclFreeTorWorker(void* handle) {
     OpenCLTorWorker* w = (OpenCLTorWorker*)handle;
     if (!w) return;
-    clReleaseMemObject(w->matchOffsetBuf);
-    clReleaseMemObject(w->matchFoundBuf);
-    clReleaseMemObject(w->patLensBuf);
-    clReleaseMemObject(w->patOffsetsBuf);
-    clReleaseMemObject(w->patBytesBuf);
-    clReleaseMemObject(w->wordsBuf);
-    clReleaseMemObject(w->maskBuf);
-    clReleaseMemObject(w->wantBuf);
-    clReleaseMemObject(w->genBuf);
-    clReleaseMemObject(w->scratchProdBuf);
-    clReleaseMemObject(w->scratchZBuf);
-    clReleaseMemObject(w->scratchYBuf);
-    clReleaseMemObject(w->stateBuf);
-    clReleaseKernel(w->kernel);
-    clReleaseProgram(w->program);
-    clReleaseCommandQueue(w->queue);
-    clReleaseContext(w->context);
+    cl_mem bufs[] = {w->state, w->scratch[0], w->scratch[1], w->scratch[2], w->gen,
+                     w->want, w->mask, w->words, w->found, w->offsets};
+    for (size_t i = 0; i < sizeof(bufs) / sizeof(bufs[0]); i++) {
+        if (bufs[i]) clReleaseMemObject(bufs[i]);
+    }
+    if (w->kernel) clReleaseKernel(w->kernel);
+    if (w->program) clReleaseProgram(w->program);
+    if (w->queue) clReleaseCommandQueue(w->queue);
+    if (w->context) clReleaseContext(w->context);
     free(w);
+}
+
+// Creates a buffer, filled from data unless that is NULL, and makes it the
+// kernel's next argument. Returns NULL and sets *err on failure.
+static cl_mem torBuffer(OpenCLTorWorker* w, cl_uint* arg, cl_mem_flags flags, size_t size,
+                        const void* data, cl_int* err) {
+    if (*err != CL_SUCCESS) return NULL;
+    if (data) flags |= CL_MEM_COPY_HOST_PTR;
+    cl_mem buf = clCreateBuffer(w->context, flags, size, (void*)data, err);
+    if (*err != CL_SUCCESS) return NULL;
+    *err = clSetKernelArg(w->kernel, (*arg)++, sizeof(cl_mem), &buf);
+    return buf;
+}
+
+// The position of batch_base among the kernel's arguments
+#define TOR_ARG_BATCH_BASE 6
+
+// initStates holds the 40 limbs of each thread's starting point, one limb of
+// all threads after the other. Every prefix has 8 words of wanted bits, 8 of
+// mask and the number of those words that count.
+void* oclNewTorWorker(int deviceIndex, cl_uint numThreads, const int* initStates, const int* genPrecomp,
+                      cl_uint numPrefixes, const unsigned int* wantWords, const unsigned int* maskWords,
+                      const unsigned int* prefixWords) {
+    cl_device_id dev = oclGetDevice(deviceIndex);
+    if (!dev) return NULL;
+    OpenCLTorWorker* w = (OpenCLTorWorker*)calloc(1, sizeof(OpenCLTorWorker));
+    if (!w) return NULL;
+    w->numThreads = numThreads;
+    w->numPrefixes = numPrefixes;
+
+    cl_int err;
+    w->context = clCreateContext(NULL, 1, &dev, NULL, NULL, &err);
+    if (err != CL_SUCCESS) goto fail;
+    w->queue = clCreateCommandQueue(w->context, dev, 0, &err);
+    if (err != CL_SUCCESS) goto fail;
+    size_t srcLen = strlen(torKernelSource);
+    w->program = clCreateProgramWithSource(w->context, 1, &torKernelSource, &srcLen, &err);
+    if (err != CL_SUCCESS) goto fail;
+    err = clBuildProgram(w->program, 1, &dev, NULL, NULL, NULL);
+    if (err != CL_SUCCESS) {
+        char log[8192] = "";
+        clGetProgramBuildInfo(w->program, dev, CL_PROGRAM_BUILD_LOG, sizeof(log), log, NULL);
+        fprintf(stderr, "OpenCL Tor build error: %s\n", log);
+        goto fail;
+    }
+    w->kernel = clCreateKernel(w->program, "tor_vanity_search", &err);
+    if (err != CL_SUCCESS) goto fail;
+
+    const size_t scratchSize = (size_t)numThreads * TOR_KEYS_PER_DISPATCH * 10 * sizeof(cl_int);
+    const size_t prefixSize = (size_t)numPrefixes * 8 * sizeof(cl_uint);
+    cl_uint arg = 0;
+    w->state = torBuffer(w, &arg, CL_MEM_READ_WRITE, (size_t)numThreads * 40 * sizeof(cl_int), initStates, &err);
+    for (int i = 0; i < 3; i++) {
+        w->scratch[i] = torBuffer(w, &arg, CL_MEM_READ_WRITE, scratchSize, NULL, &err);
+    }
+    w->gen = torBuffer(w, &arg, CL_MEM_READ_ONLY, 30 * sizeof(cl_int), genPrecomp, &err);
+    if (err != CL_SUCCESS) goto fail;
+    err = clSetKernelArg(w->kernel, arg++, sizeof(cl_uint), &w->numThreads);
+    if (err != CL_SUCCESS) goto fail;
+    arg++; // batch_base is set for every dispatch
+    err = clSetKernelArg(w->kernel, arg++, sizeof(cl_uint), &w->numPrefixes);
+    w->want = torBuffer(w, &arg, CL_MEM_READ_ONLY, prefixSize, wantWords, &err);
+    w->mask = torBuffer(w, &arg, CL_MEM_READ_ONLY, prefixSize, maskWords, &err);
+    w->words = torBuffer(w, &arg, CL_MEM_READ_ONLY, numPrefixes * sizeof(cl_uint), prefixWords, &err);
+    w->found = torBuffer(w, &arg, CL_MEM_READ_WRITE, numPrefixes * sizeof(cl_int), NULL, &err);
+    w->offsets = torBuffer(w, &arg, CL_MEM_READ_WRITE, numPrefixes * sizeof(cl_ulong), NULL, &err);
+    if (err != CL_SUCCESS) goto fail;
+    w->foundDirty = 1; // not cleared yet
+    return w;
+
+fail:
+    oclFreeTorWorker(w);
+    return NULL;
+}
+
+// Runs the kernel dispatches times in a row. Each prefix that matched has its
+// flag set in found and the offset of one match in offsets; both have room
+// for all prefixes. Returns 1 on success, 0 on error.
+int oclRunTorBatch(void* handle, unsigned int dispatches, int* found, uint64_t* offsets) {
+    OpenCLTorWorker* w = (OpenCLTorWorker*)handle;
+    if (!w) return 0;
+    const size_t foundSize = w->numPrefixes * sizeof(cl_int);
+
+    if (w->foundDirty) {
+        memset(found, 0, foundSize);
+        if (clEnqueueWriteBuffer(w->queue, w->found, CL_TRUE, 0, foundSize, found, 0, NULL, NULL) != CL_SUCCESS) return 0;
+        w->foundDirty = 0;
+    }
+
+    const double start = nowNs();
+    const size_t globalSize = w->numThreads;
+    for (unsigned int i = 0; i < dispatches; i++) {
+        if (clSetKernelArg(w->kernel, TOR_ARG_BATCH_BASE, sizeof(cl_ulong), &w->walked) != CL_SUCCESS) return 0;
+        if (clEnqueueNDRangeKernel(w->queue, w->kernel, 1, NULL, &globalSize, NULL, 0, NULL, NULL) != CL_SUCCESS) return 0;
+        w->walked += TOR_KEYS_PER_DISPATCH;
+    }
+    if (clFlush(w->queue) != CL_SUCCESS) return 0;
+    sleepNs(w->nsPerDispatch * dispatches * 0.9);
+
+    // The blocking read waits for the kernels to finish
+    if (clEnqueueReadBuffer(w->queue, w->found, CL_TRUE, 0, foundSize, found, 0, NULL, NULL) != CL_SUCCESS) return 0;
+    w->nsPerDispatch = (nowNs() - start) / dispatches;
+
+    for (cl_uint i = 0; i < w->numPrefixes; i++) {
+        if (found[i] != 0) w->foundDirty = 1;
+    }
+    if (w->foundDirty && clEnqueueReadBuffer(w->queue, w->offsets, CL_TRUE, 0, w->numPrefixes * sizeof(cl_ulong),
+                                             offsets, 0, NULL, NULL) != CL_SUCCESS) return 0;
+    return 1;
 }
 */
 import "C"
@@ -485,8 +411,10 @@ import (
 	"filippo.io/edwards25519"
 )
 
-const torNumThreads = 32768
-const torThreadStride = uint64(1) << 32
+const (
+	torThreads      = 32768
+	torThreadStride = uint64(1) << C.TOR_STRIDE_BITS
+)
 
 // TorGPUAvailable reports whether Tor v3 OpenCL GPU acceleration is available.
 func TorGPUAvailable() bool {
@@ -498,116 +426,80 @@ func NewTorWorker(cfg TorWorkerConfig) (*TorWorker, error) {
 	if !Available() {
 		return nil, fmt.Errorf("no OpenCL GPU available")
 	}
-	if cfg.StartPoint == nil || len(cfg.Prefixes) == 0 {
-		return nil, fmt.Errorf("invalid Tor GPU worker config")
+	if cfg.StartPoint == nil {
+		return nil, fmt.Errorf("no starting point for the Tor search")
+	}
+	want, mask, words, err := torPrefixMasks(cfg.Prefixes)
+	if err != nil {
+		return nil, err
 	}
 
-	// Build SoA initial extended coordinates for all threads in parallel:
-	// thread gid starts at StartPoint + gid * torThreadStride * G.
-	var strideBuf [32]byte
-	binary.LittleEndian.PutUint64(strideBuf[:8], torThreadStride)
-	strideScalar, _ := edwards25519.NewScalar().SetCanonicalBytes(strideBuf[:])
-	stridePoint := new(edwards25519.Point).ScalarBaseMult(strideScalar)
-
-	initStates := make([]int32, torNumThreads*40)
-	workers := runtime.NumCPU()
-	if workers < 1 {
-		workers = 1
-	}
-	if workers > 16 {
-		workers = 16
-	}
-	chunk := (torNumThreads + workers - 1) / workers
-	var wg sync.WaitGroup
-	for w := 0; w < workers; w++ {
-		startGid := w * chunk
-		if startGid >= torNumThreads {
-			break
-		}
-		endGid := min(startGid+chunk, torNumThreads)
-		wg.Add(1)
-		go func(from, to int) {
-			defer wg.Done()
-			var offBuf [32]byte
-			binary.LittleEndian.PutUint64(offBuf[:8], uint64(from)*torThreadStride)
-			offScalar, _ := edwards25519.NewScalar().SetCanonicalBytes(offBuf[:])
-			cur := new(edwards25519.Point).ScalarBaseMult(offScalar)
-			cur.Add(cur, cfg.StartPoint)
-			for gid := from; gid < to; gid++ {
-				coords := torPointCoords(cur)
-				for k := 0; k < 40; k++ {
-					initStates[k*torNumThreads+gid] = coords[k]
-				}
-				cur.Add(cur, stridePoint)
-			}
-		}(startGid, endGid)
-	}
-	wg.Wait()
-
+	initStates := torStartPoints(cfg.StartPoint)
 	genPrecomp := torGenPrecomp()
-	want, mask, words := CompilePrefixMasks(cfg.Prefixes)
-	if len(words) == 0 {
-		// Provide dummy mask arrays for contains-only edge cases
-		want = make([]uint32, len(cfg.Prefixes)*8)
-		mask = make([]uint32, len(cfg.Prefixes)*8)
-		words = make([]uint32, len(cfg.Prefixes))
-	}
-
-	var patBytes []byte
-	patOffsets := make([]uint32, len(cfg.Prefixes))
-	patLens := make([]uint32, len(cfg.Prefixes))
-	for i, p := range cfg.Prefixes {
-		patOffsets[i] = uint32(len(patBytes))
-		patLens[i] = uint32(len(p))
-		patBytes = append(patBytes, []byte(p)...)
-	}
-	if len(patBytes) == 0 {
-		patBytes = []byte{0}
-	}
-
-	containsFlag := 0
-	if cfg.Contains {
-		containsFlag = 1
-	}
-
 	handle := C.oclNewTorWorker(
 		C.int(cfg.DeviceIndex),
-		C.int(torNumThreads),
+		C.cl_uint(torThreads),
 		(*C.int)(unsafe.Pointer(&initStates[0])),
 		(*C.int)(unsafe.Pointer(&genPrecomp[0])),
-		C.int(containsFlag),
-		C.int(len(cfg.Prefixes)),
+		C.cl_uint(len(words)),
 		(*C.uint)(unsafe.Pointer(&want[0])),
 		(*C.uint)(unsafe.Pointer(&mask[0])),
 		(*C.uint)(unsafe.Pointer(&words[0])),
-		(*C.uchar)(unsafe.Pointer(&patBytes[0])),
-		C.int(len(patBytes)),
-		(*C.uint)(unsafe.Pointer(&patOffsets[0])),
-		(*C.uint)(unsafe.Pointer(&patLens[0])),
 	)
 	if handle == nil {
 		return nil, fmt.Errorf("failed to create OpenCL Tor v3 worker")
 	}
+	return &TorWorker{
+		impl:       &openclTorWorker{handle: handle},
+		dispatches: 1,
+		perDisp:    torThreads * C.TOR_KEYS_PER_DISPATCH,
+		found:      make([]int32, len(words)),
+		offsets:    make([]uint64, len(words)),
+	}, nil
+}
 
-	return &TorWorker{impl: &openclTorWorker{handle: handle}}, nil
+// torStartPoints returns the point each thread starts from, start + gid *
+// torThreadStride * G, in the layout of oclNewTorWorker.
+func torStartPoints(start *edwards25519.Point) []int32 {
+	multiple := func(gid int) *edwards25519.Point {
+		var buf [32]byte
+		binary.LittleEndian.PutUint64(buf[:8], uint64(gid)*torThreadStride)
+		s, _ := edwards25519.NewScalar().SetCanonicalBytes(buf[:])
+		return new(edwards25519.Point).ScalarBaseMult(s)
+	}
+	stride := multiple(1)
+
+	states := make([]int32, torThreads*40)
+	workers := min(runtime.NumCPU(), 16)
+	chunk := (torThreads + workers - 1) / workers
+	var wg sync.WaitGroup
+	for from := 0; from < torThreads; from += chunk {
+		wg.Add(1)
+		go func(from, to int) {
+			defer wg.Done()
+			cur := multiple(from)
+			cur.Add(cur, start)
+			for gid := from; gid < to; gid++ {
+				for k, limb := range torPointCoords(cur) {
+					states[k*torThreads+gid] = limb
+				}
+				cur.Add(cur, stride)
+			}
+		}(from, min(from+chunk, torThreads))
+	}
+	wg.Wait()
+	return states
 }
 
 type openclTorWorker struct {
 	handle unsafe.Pointer
 }
 
-func (w *openclTorWorker) runBatch() (TorBatchResult, error) {
-	var mf C.int
-	var mo C.uint64_t
-	checked := C.oclRunTorBatch(w.handle, &mf, &mo)
-	if checked == 0 {
-		return TorBatchResult{}, fmt.Errorf("OpenCL Tor kernel execution failed")
+func (w *openclTorWorker) runBatch(dispatches int, found []int32, offsets []uint64) error {
+	if C.oclRunTorBatch(w.handle, C.uint(dispatches), (*C.int)(unsafe.Pointer(&found[0])), (*C.uint64_t)(unsafe.Pointer(&offsets[0]))) == 0 {
+		return fmt.Errorf("OpenCL Tor kernel execution failed")
 	}
-	return TorBatchResult{
-		Found:       mf != 0,
-		MatchOffset: uint64(mo),
-		Checked:     uint64(checked),
-	}, nil
+	return nil
 }
 
 func (w *openclTorWorker) close() {

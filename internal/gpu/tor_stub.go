@@ -4,7 +4,8 @@ package gpu
 
 import "fmt"
 
-// TorGPUAvailable reports whether Tor v3 GPU acceleration is compiled in.
+// TorGPUAvailable reports whether the GPU can search for Tor v3 addresses.
+// There is only an OpenCL kernel for them, not a Metal one.
 func TorGPUAvailable() bool { return false }
 
 // NewTorWorker returns an error when Tor v3 OpenCL GPU support is not compiled in.

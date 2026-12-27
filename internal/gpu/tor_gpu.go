@@ -2,41 +2,105 @@ package gpu
 
 import (
 	"encoding/binary"
+	"errors"
+	"fmt"
+	"slices"
+	"time"
+
 	"filippo.io/edwards25519"
 	"filippo.io/edwards25519/field"
+
+	"github.com/go-i2p/i2p-vanitygen/internal/destination"
 )
 
 // TorWorkerConfig configures a GPU Tor v3 vanity search worker.
 type TorWorkerConfig struct {
 	DeviceIndex int
-	StartPoint  *edwards25519.Point // starting public key point P0
-	Prefixes    []string            // lowercase patterns to match
-	Contains    bool                // false = prefix mode, true = contains mode
+	StartPoint  *edwards25519.Point // the public key to search on from
+	Prefixes    []string            // lowercase base32 prefixes
 }
 
 // TorBatchResult holds the outcome of one Tor v3 GPU batch.
 type TorBatchResult struct {
-	Found       bool
-	MatchOffset uint64 // scalar offset from StartPoint (reconstruct via AdvanceBy)
-	Checked     uint64
+	// Matches has the matching keys as their distance from StartPoint, in
+	// multiples of the generator, at most one for each prefix. The GPU only
+	// compares the first torMaxPrefix characters.
+	Matches []uint64
+	Checked uint64
 }
+
+// torMaxPrefix is how many characters of an address the GPU compares. They
+// are all from the public key's y coordinate; later ones depend on the sign of
+// x and on the checksum.
+const torMaxPrefix = 49
 
 // TorWorker represents an active Tor v3 GPU compute session.
 type TorWorker struct {
-	impl torWorkerImpl
+	impl       torWorkerImpl
+	dispatches int    // kernel runs per batch, adjusted to targetBatchTime
+	perDisp    uint64 // keys per kernel run
+	found      []int32
+	offsets    []uint64
 }
 
-func (w *TorWorker) RunBatch() (TorBatchResult, error) { return w.impl.runBatch() }
-func (w *TorWorker) Close()                            { w.impl.close() }
+// maxTorDispatches bounds how much work is queued on the GPU at once.
+const maxTorDispatches = 256
 
 type torWorkerImpl interface {
-	runBatch() (TorBatchResult, error)
+	// runBatch runs the kernel the given number of times. For each prefix
+	// that matched it sets found and the offset of one match.
+	runBatch(dispatches int, found []int32, offsets []uint64) error
 	close()
 }
 
-// FeFromBytes converts a 32-byte little-endian field element into ref10's
+// RunBatch searches the next keys. Blocks until the GPU finishes.
+func (w *TorWorker) RunBatch() (TorBatchResult, error) {
+	n := w.dispatches
+	start := time.Now()
+	if err := w.impl.runBatch(n, w.found, w.offsets); err != nil {
+		return TorBatchResult{}, err
+	}
+	if elapsed := time.Since(start); elapsed < targetBatchTime/2 && n < maxTorDispatches {
+		w.dispatches *= 2
+	} else if elapsed > targetBatchTime*2 && n > 1 {
+		w.dispatches /= 2
+	}
+
+	res := TorBatchResult{Checked: uint64(n) * w.perDisp}
+	for i, found := range w.found {
+		// One key can match several prefixes
+		if found != 0 && !slices.Contains(res.Matches, w.offsets[i]) {
+			res.Matches = append(res.Matches, w.offsets[i])
+		}
+	}
+	return res, nil
+}
+
+// Close releases all GPU resources.
+func (w *TorWorker) Close() { w.impl.close() }
+
+// torPrefixMasks converts lowercase base32 prefixes to 8 big-endian words of
+// wanted bits and 8 of mask each, and the number of those words that count.
+func torPrefixMasks(prefixes []string) (want, mask, words []uint32, err error) {
+	if len(prefixes) == 0 {
+		return nil, nil, nil, errors.New("no prefix to search for")
+	}
+	for _, p := range prefixes {
+		bits := destination.NewPrefixBits(p[:min(len(p), torMaxPrefix)])
+		w, m, n, never := bits.Words()
+		if never {
+			return nil, nil, nil, fmt.Errorf("prefix %q cannot occur in an address", p)
+		}
+		want = append(want, w[:]...)
+		mask = append(mask, m[:]...)
+		words = append(words, n)
+	}
+	return want, mask, words, nil
+}
+
+// feFromBytes converts a 32-byte little-endian field element into ref10's
 // 10-limb radix-2^25.5 signed representation.
-func FeFromBytes(s []byte) [10]int32 {
+func feFromBytes(s []byte) [10]int32 {
 	load4 := func(in []byte) int64 { return int64(binary.LittleEndian.Uint32(in)) }
 	load3 := func(in []byte) int64 {
 		return int64(in[0]) | (int64(in[1]) << 8) | (int64(in[2]) << 16)
@@ -105,10 +169,10 @@ func FeFromBytes(s []byte) [10]int32 {
 func torPointCoords(p *edwards25519.Point) [40]int32 {
 	X, Y, Z, T := p.ExtendedCoordinates()
 	var out [40]int32
-	fx := FeFromBytes(X.Bytes())
-	fy := FeFromBytes(Y.Bytes())
-	fz := FeFromBytes(Z.Bytes())
-	ft := FeFromBytes(T.Bytes())
+	fx := feFromBytes(X.Bytes())
+	fy := feFromBytes(Y.Bytes())
+	fz := feFromBytes(Z.Bytes())
+	ft := feFromBytes(T.Bytes())
 	copy(out[0:10], fx[:])
 	copy(out[10:20], fy[:])
 	copy(out[20:30], fz[:])
@@ -136,9 +200,9 @@ func torGenPrecomp() [30]int32 {
 	xy2d.Add(&xy2d, &xy2d)
 
 	var out [30]int32
-	a := FeFromBytes(ypx.Bytes())
-	b := FeFromBytes(ymx.Bytes())
-	c := FeFromBytes(xy2d.Bytes())
+	a := feFromBytes(ypx.Bytes())
+	b := feFromBytes(ymx.Bytes())
+	c := feFromBytes(xy2d.Bytes())
 	copy(out[0:10], a[:])
 	copy(out[10:20], b[:])
 	copy(out[20:30], c[:])

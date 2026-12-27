@@ -2,6 +2,7 @@ package generator
 
 import (
 	"context"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -246,11 +247,19 @@ func (g *Generator) i2pWorker(ctx context.Context, workerID int, totalChecked *a
 	counter := baseCounter
 	const batchSize = 1024
 
-	for {
+	for batch := 1; ; batch++ {
 		select {
 		case <-ctx.Done():
 			return
 		default:
+		}
+
+		// This loop never blocks. With a worker on every core, the goroutine
+		// that feeds the GPU would wait up to 10 ms for one of them each time
+		// the GPU finishes, so step aside for it, but not so often that many
+		// workers get in each other's way.
+		if batch%16 == 0 {
+			runtime.Gosched()
 		}
 
 		match, found := search.Find(counter, batchSize)

@@ -15,6 +15,7 @@ package gpu
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <time.h>
 
 // Number of 32-bit words in the parameter buffer passed with every batch.
 #define OCL_PARAM_WORDS 1200
@@ -31,7 +32,29 @@ typedef struct {
     cl_mem paramsBuf;
     cl_mem outBuf;
     int outDirty;
+    double nsPerThread; // how long a kernel thread took in the last batch
 } OpenCLWorker;
+
+// NVIDIA's driver keeps a CPU core busy for as long as it waits for the GPU.
+// Sleeping for most of the time a batch is expected to take leaves that core
+// to the CPU search. Not on Windows, where a sleep can last 15 ms too long.
+#ifdef _WIN32
+static double nowNs(void) { return 0; }
+static void sleepNs(double ns) { (void)ns; }
+#else
+static double nowNs(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1e9 + t.tv_nsec;
+}
+
+static void sleepNs(double ns) {
+    if (ns < 1e6) return;
+    struct timespec t = {(time_t)(ns / 1e9), 0};
+    t.tv_nsec = (long)(ns - t.tv_sec * 1e9);
+    nanosleep(&t, NULL);
+}
+#endif
 
 static cl_device_id* g_devices = NULL;
 static int g_deviceCount = 0;
@@ -272,13 +295,21 @@ int oclRunBatch(void* handle, const unsigned int* params, unsigned int count,
     }
 
     // Dispatch
+    const double start = nowNs();
     size_t globalSize = (size_t)count;
     err = clEnqueueNDRangeKernel(w->queue, w->kernel, 1, NULL, &globalSize, NULL, 0, NULL, NULL);
     if (err != CL_SUCCESS) return 0;
 
-    // Read results; the blocking read waits for the kernel to finish
+    // Without the flush the driver may not start the kernel before the read
+    err = clFlush(w->queue);
+    if (err != CL_SUCCESS) return 0;
+    sleepNs(w->nsPerThread * count * 0.9);
+
+    // Read results; the blocking read waits for the kernel to finish. If the
+    // sleep was too long, the next one is a tenth shorter.
     err = clEnqueueReadBuffer(w->queue, w->outBuf, CL_TRUE, 0, outSize, out, 0, NULL, NULL);
     if (err != CL_SUCCESS) return 0;
+    w->nsPerThread = (nowNs() - start) / count;
 
     for (int i = 0; i < OCL_RESULT_WORDS; i += 2) {
         if (out[i] != 0) w->outDirty = 1;

@@ -14,7 +14,7 @@ Instead of accepting a randomly generated address, search for one that starts wi
 
 - **I2P + Tor v3** — generate vanity `.b32.i2p` and `.onion` addresses
 - **GPU acceleration** — Metal (macOS), OpenCL (Windows/Linux) for massively parallel I2P key searching
-- **Parallel CPU generation** — uses all available CPU cores (~22M keys/sec per core for I2P, ~8M for Tor on an Apple M4)
+- **Parallel CPU generation** — uses all available CPU cores (~30M keys/sec per core for I2P, ~8M for Tor on an Apple M4)
 - **Real-time progress** — live speed, checked count, and estimated time to find a match
 - **Auto-update** — checks for new releases on GitHub and updates in-place
 - **Code signed** — all platform binaries are signed and verifiable
@@ -60,9 +60,9 @@ Speeds measured on an Apple M4 (10 cores, built-in GPU):
 
 | Setup | I2P | Tor v3 |
 |---|---:|---:|
-| 1 CPU core | 22M keys/sec | 7.9M keys/sec |
-| 10 CPU cores | 132M keys/sec | 42M keys/sec |
-| 10 CPU cores + GPU | 381M keys/sec | CPU only |
+| 1 CPU core | 30M keys/sec | 7.9M keys/sec |
+| 10 CPU cores | 210M keys/sec | 42M keys/sec |
+| 10 CPU cores + GPU | 700M keys/sec | CPU only |
 
 Average time to find a match at those speeds:
 
@@ -70,11 +70,11 @@ Average time to find a match at those speeds:
 |:---:|---|---|---|
 | 1–4 | Instant | Instant | Instant |
 | 5 | Instant | Instant | ~1 second |
-| 6 | ~3 seconds | ~8 seconds | ~25 seconds |
-| 7 | ~90 seconds | ~4 minutes | ~14 minutes |
-| 8 | ~48 minutes | ~2.5 hours | ~7 hours |
-| 9 | ~1 day | ~3 days | ~10 days |
-| 10 | ~5 weeks | ~3 months | ~10 months |
+| 6 | ~2 seconds | ~5 seconds | ~25 seconds |
+| 7 | ~50 seconds | ~3 minutes | ~14 minutes |
+| 8 | ~26 minutes | ~1.5 hours | ~7 hours |
+| 9 | ~14 hours | ~2 days | ~10 days |
+| 10 | ~19 days | ~2 months | ~10 months |
 
 These are averages, and the search is down to luck: about half of all searches finish in under 70% of the time shown, and about one in seven takes more than twice as long.
 

@@ -58,6 +58,13 @@ func TestUsageErrors(t *testing.T) {
 		{"-prefix hello -cores 0 -gpu=false", "nothing to search with"},
 		{"-prefix hello -cores 0 -network torv3 -gpu=false", "nothing to search with"},
 		{"-prefix hello -network torv3 -gpu=false -gpu-device 0", "-gpu-device needs"},
+		{"-suffix ,", "no suffix given"},
+		{"-prefix hello -suffix alpha", "only one of"},
+		{"-suffix hello", `invalid suffix "hello": these addresses only end in a or q`},
+		{"-suffix alpha,hello -network torv3", `invalid suffix "alpha": these addresses only end in ad, id, qd or yd`},
+		{"-contains he11o", `invalid word "he11o"`},
+		{"-contains hello -gpu-device 0", "-gpu-device needs"},
+		{"-contains hello -cores 0", "nothing to search with"},
 		{"-prefix hello -gpu-device 99", "no usable GPU with index 99"},
 		{"-prefix hello -nosuchflag", "flag provided but not defined"},
 	}
@@ -79,6 +86,27 @@ func TestHelpAndVersion(t *testing.T) {
 	stdout.Reset()
 	if code := Run([]string{"-version"}, &stdout, &stderr); code != 0 || stdout.String() != "dev\n" {
 		t.Errorf("-version: exit code %d, stdout %q", code, stdout.String())
+	}
+}
+
+func TestSearchOtherModes(t *testing.T) {
+	tests := []struct{ network, option, pattern string }{
+		{"i2p", "-suffix", "xa"},
+		{"i2p", "-contains", "xyz"},
+		{"torv3", "-suffix", "xad"},
+		{"torv3", "-contains", "xyz"},
+	}
+	for _, tt := range tests {
+		var stdout, stderr bytes.Buffer
+		code := Run([]string{"-network", tt.network, tt.option, tt.pattern, "-cores", "2", "-out", t.TempDir()}, &stdout, &stderr)
+		addr, _, _ := strings.Cut(stdout.String(), "\t")
+		addr, _, _ = strings.Cut(addr, ".")
+		if tt.option == "-suffix" && !strings.HasSuffix(addr, tt.pattern) || !strings.Contains(addr, tt.pattern) || code != exitFound {
+			t.Errorf("%v: exit code %d, address %q, stderr %q", tt, code, addr, stderr.String())
+		}
+		if strings.Contains(stderr.String(), "GPU") {
+			t.Errorf("%v: a GPU is mentioned, but cannot do this search: %q", tt, stderr.String())
+		}
 	}
 }
 

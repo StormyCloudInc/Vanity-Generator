@@ -44,6 +44,7 @@ type controls struct {
 	endlessToggle  widget.Bool
 	soundToggle    widget.Bool
 	autoSaveToggle widget.Bool
+	modeBtns       [3]widget.Clickable // by address.MatchMode
 	netI2PBtn      widget.Clickable
 	netTorBtn      widget.Clickable
 	scrollList     widget.List
@@ -79,8 +80,10 @@ type view struct {
 	estimate string
 	longest  string
 	results  []generator.Result
-	saved    bool     // the keys of all results are saved
-	prefixes []string // prefixes the results were searched with
+	saved    bool              // the keys of all results are saved
+	prefixes []string          // patterns the results were searched with
+	resMode  address.MatchMode // match mode the results were searched with
+	suffix   string            // network suffix (.b32.i2p or .onion)
 	update   *updater.Release
 }
 
@@ -98,6 +101,8 @@ func (s *state) snapshot() view {
 		results:  append([]generator.Result(nil), s.results...),
 		saved:    s.saved,
 		prefixes: s.matchPrefixes,
+		resMode:  s.resMode,
+		suffix:   s.scheme.Suffix(),
 	}
 	if s.updateAvailable {
 		v.update = s.updateRelease
@@ -529,8 +534,22 @@ func segmentBtn(gtx layout.Context, th *material.Theme, btn *widget.Clickable, n
 
 func layoutPrefix(gtx layout.Context, th *material.Theme, s *state, c *controls, v view) layout.Dimensions {
 	msg, isErr := prefixHint(s)
+	modeChip := func(mode address.MatchMode, label string) layout.FlexChild {
+		return layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return chip(gtx, th, &c.modeBtns[mode], label, s.matchMode == mode)
+		})
+	}
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-		layout.Rigid(sectionLabel(th, "PREFIX")),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+				layout.Flexed(1, sectionLabel(th, strings.ToUpper(s.matchMode.String()))),
+				modeChip(address.MatchPrefix, "Prefix"),
+				layout.Rigid(hspace(4)),
+				modeChip(address.MatchSuffix, "Suffix"),
+				layout.Rigid(hspace(4)),
+				modeChip(address.MatchContains, "Contains"),
+			)
+		}),
 		layout.Rigid(vspace(8)),
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 			return layoutPrefixField(gtx, th, s, c)
@@ -552,27 +571,64 @@ func layoutPrefix(gtx layout.Context, th *material.Theme, s *state, c *controls,
 				}),
 			)
 		}),
-		// An endless search also says how long its longest prefix takes
+		// An endless search also says how long its rarest pattern takes
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 			if isErr || v.longest == "" {
 				return layout.Dimensions{}
 			}
-			lbl := monoLabel(th, 12, "longest prefix "+v.longest, colorLabel, font.Normal)
+			lbl := monoLabel(th, 12, "longest "+s.matchMode.Pattern()+" "+v.longest, colorLabel, font.Normal)
 			lbl.Alignment = text.End
 			return layout.Inset{Top: unit.Dp(4)}.Layout(gtx, lbl.Layout)
 		}),
 	)
 }
 
+// chip draws one of a row of small buttons of which one is active.
+func chip(gtx layout.Context, th *material.Theme, btn *widget.Clickable, label string, active bool) layout.Dimensions {
+	return btn.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		bg, fg := colorCard, colorLabel
+		border := colorCardBorder
+		weight := font.Medium
+		if active {
+			bg, fg, border, weight = colorAccentBg, colorAccent, colorAccent, font.SemiBold
+		} else if btn.Hovered() && gtx.Enabled() {
+			bg = colorRaised
+		}
+		if gtx.Enabled() {
+			pointer.CursorPointer.Add(gtx.Ops)
+		}
+		return layout.Stack{}.Layout(gtx,
+			layout.Expanded(func(gtx layout.Context) layout.Dimensions {
+				fillRRect(gtx, gtx.Constraints.Min, 6, bg, border)
+				return layout.Dimensions{Size: gtx.Constraints.Min}
+			}),
+			layout.Stacked(func(gtx layout.Context) layout.Dimensions {
+				return layout.Inset{Top: unit.Dp(4), Bottom: unit.Dp(4), Left: unit.Dp(8), Right: unit.Dp(8)}.Layout(gtx,
+					uiLabel(th, 11, label, fg, weight).Layout,
+				)
+			}),
+		)
+	})
+}
+
+var patternNames = [...]string{
+	address.MatchPrefix:   "prefixes",
+	address.MatchSuffix:   "suffixes",
+	address.MatchContains: "words",
+}
+
 func prefixHint(s *state) (msg string, isErr bool) {
 	for _, p := range s.prefixes {
-		if err := s.scheme.ValidatePrefix(p); err != nil {
+		if err := s.validate(p); err != nil {
 			return fmt.Sprintf("%q: %s", p, err.Error()), true
 		}
 	}
 	switch n := len(s.prefixes); n {
 	case 0:
-		return "Separate multiple prefixes with commas or spaces", false
+		if s.matchMode == address.MatchSuffix {
+			return "Addresses always end in " + strings.Join(s.scheme.Endings(), ", "), false
+		}
+		return fmt.Sprintf("Separate multiple %s with commas or spaces", patternNames[s.matchMode]), false
 	case 1:
 		l := len(s.prefixes[0])
 		unit := "characters"
@@ -581,7 +637,7 @@ func prefixHint(s *state) (msg string, isErr bool) {
 		}
 		return fmt.Sprintf("%d %s · ~%s attempts", l, unit, formatAttempts(s.combinedAttempts())), false
 	default:
-		return fmt.Sprintf("%d prefixes · ~%s attempts", n, formatAttempts(s.combinedAttempts())), false
+		return fmt.Sprintf("%d %s · ~%s attempts", n, patternNames[s.matchMode], formatAttempts(s.combinedAttempts())), false
 	}
 }
 
@@ -595,7 +651,7 @@ func layoutPrefixField(gtx layout.Context, th *material.Theme, s *state, c *cont
 				layout.Rigid(monoLabel(th, size, ">", colorAccent, font.Normal).Layout),
 				layout.Rigid(hspace(10)),
 				layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-					const hint = "prefix"
+					hint := s.matchMode.Pattern()
 					fnt := font.Font{Typeface: typefaceMono, Weight: font.Bold}
 
 					// Monospace, so the ghost starts a whole number of cells in
@@ -608,7 +664,14 @@ func layoutPrefixField(gtx layout.Context, th *material.Theme, s *state, c *cont
 						cell := monoCellWidth(gtx, th, fnt, size)
 						suffix := s.scheme.Suffix()
 						dots := int(float32(gtx.Constraints.Max.X)/cell) - used - len(suffix)
-						if dots >= 2 {
+						fits := dots >= 2
+						switch s.matchMode {
+						case address.MatchSuffix:
+							dots, fits = 0, dots >= 0 // nothing comes in between
+						case address.MatchContains:
+							fits = false // it can be anywhere
+						}
+						if fits {
 							ghost := monoLabel(th, size, strings.Repeat("·", dots)+suffix, colorMuted, font.Normal)
 							ghost.MaxLines = 1
 							ggtx := gtx
@@ -658,8 +721,8 @@ func layoutComputePanel(gtx layout.Context, th *material.Theme, s *state, c *con
 			)
 		},
 	}
-	// GPU acceleration (only shown when GPU is available and scheme supports it)
-	if s.gpuAvailable && s.scheme.SupportsGPU() {
+	// GPU acceleration (only shown when there is a GPU that can do the search)
+	if s.gpuAvailable && address.SupportsGPU(s.scheme, s.matchMode) {
 		rows = append(rows, func(gtx layout.Context) layout.Dimensions {
 			return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
 				layout.Rigid(rowLabel("GPU")),
@@ -857,10 +920,11 @@ func layoutResults(gtx layout.Context, th *material.Theme, c *controls, v view) 
 		// Show all results, most recent first
 		for i := count - 1; i >= 0; i-- {
 			addr := v.results[i].Address
+			hlStart, hlEnd := matchRange(addr, v.suffix, v.prefixes, v.resMode)
 			children = append(children,
 				layout.Rigid(vspace(12)),
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return layoutAddress(gtx, th, addr, matchLen(addr, v.prefixes))
+					return layoutAddress(gtx, th, addr, hlStart, hlEnd)
 				}),
 			)
 		}
@@ -882,20 +946,20 @@ func layoutResults(gtx layout.Context, th *material.Theme, c *controls, v view) 
 	})
 }
 
-// matchLen returns the length of the longest searched prefix addr starts with.
-func matchLen(addr string, prefixes []string) int {
-	n := 0
-	for _, p := range prefixes {
-		if len(p) > n && strings.HasPrefix(addr, p) {
-			n = len(p)
+// matchRange returns where addr has the longest of the patterns it was found for.
+func matchRange(addr, suffix string, patterns []string, mode address.MatchMode) (start, end int) {
+	addr = strings.TrimSuffix(addr, suffix)
+	for _, p := range patterns {
+		if i := mode.Index(addr, p); i >= 0 && len(p) > end-start {
+			start, end = i, i+len(p)
 		}
 	}
-	return n
+	return start, end
 }
 
-// layoutAddress draws addr wrapped to the available width, with its first hl
-// characters highlighted.
-func layoutAddress(gtx layout.Context, th *material.Theme, addr string, hl int) layout.Dimensions {
+// layoutAddress draws addr wrapped to the available width, with characters in
+// [hlStart, hlEnd) highlighted.
+func layoutAddress(gtx layout.Context, th *material.Theme, addr string, hlStart, hlEnd int) layout.Dimensions {
 	const size = unit.Sp(14)
 	cell := monoCellWidth(gtx, th, font.Font{Typeface: typefaceMono}, size)
 	perLine := int(float32(gtx.Constraints.Max.X) / cell)
@@ -906,17 +970,24 @@ func layoutAddress(gtx layout.Context, th *material.Theme, addr string, hl int) 
 	var lines []layout.FlexChild
 	for start := 0; start < len(addr); start += perLine {
 		end := min(start+perLine, len(addr))
-		head, rest := "", addr[start:end]
-		if start < hl {
-			cut := min(hl, end) - start
-			head, rest = rest[:cut], rest[cut:]
+		line := addr[start:end]
+		s := max(hlStart, start) - start
+		e := min(hlEnd, end) - start
+		var before, mid, after string
+		if s < e && e > 0 && s < len(line) {
+			before = line[:s]
+			mid = line[s:e]
+			after = line[e:]
+		} else {
+			before = line
 		}
 		lines = append(lines, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 			// Lines are pre-wrapped; don't let rounding wrap them again
 			gtx.Constraints = layout.Constraints{Max: image.Pt(1e6, gtx.Constraints.Max.Y)}
 			return layout.Flex{}.Layout(gtx,
-				layout.Rigid(monoLabel(th, size, head, colorAccent, font.Bold).Layout),
-				layout.Rigid(monoLabel(th, size, rest, colorTextBody, font.Normal).Layout),
+				layout.Rigid(monoLabel(th, size, before, colorTextBody, font.Normal).Layout),
+				layout.Rigid(monoLabel(th, size, mid, colorAccent, font.Bold).Layout),
+				layout.Rigid(monoLabel(th, size, after, colorTextBody, font.Normal).Layout),
 			)
 		}))
 	}

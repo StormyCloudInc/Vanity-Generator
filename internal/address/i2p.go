@@ -16,6 +16,10 @@ func (I2PScheme) EstimateAttempts(n int) float64           { return destination.
 func (I2PScheme) MaxPrefixLen() int                        { return 52 }
 func (I2PScheme) SupportsGPU() bool                        { return true }
 
+// Endings follows from the length of the hash: 256 bits are 51 characters and
+// one more bit, padded with zeros.
+func (I2PScheme) Endings() []string { return []string{"a", "q"} }
+
 func (I2PScheme) NewCandidate() (Candidate, error) {
 	d, err := destination.NewRandom()
 	if err != nil {
@@ -32,6 +36,21 @@ type I2PCandidate struct {
 func (c *I2PCandidate) Address() string     { return c.Dest.B32Address() }
 func (c *I2PCandidate) FullAddress() string { return c.Dest.FullB32Address() }
 func (c *I2PCandidate) SaveKeys(path string) error { return c.Dest.SaveKeys(path) }
+
+// I2PSearcher checks the addresses that different counters give a candidate.
+type I2PSearcher interface {
+	// Find checks n counters from start on. If one gives a matching address,
+	// it returns the first such counter and leaves the candidate set to it.
+	Find(start uint64, n int) (counter uint64, found bool)
+}
+
+// NewSearcher prepares a search for any of the given lowercase patterns.
+func (c *I2PCandidate) NewSearcher(patterns []string, mode MatchMode) I2PSearcher {
+	if mode == MatchPrefix {
+		return c.Dest.NewSearcher(patterns)
+	}
+	return c.Dest.NewAddressSearcher(mode.matcher(patterns))
+}
 
 // Clone returns a deep copy of the candidate, safe to send across goroutines.
 func (c *I2PCandidate) Clone() *I2PCandidate {

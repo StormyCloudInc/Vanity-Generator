@@ -7,6 +7,7 @@ import (
 	"encoding/base32"
 	"encoding/binary"
 	"fmt"
+	"hash"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,7 +20,7 @@ import (
 	"github.com/go-i2p/i2p-vanitygen/internal/gpu"
 )
 
-var onionEncoding = base32.StdEncoding.WithPadding(base32.NoPadding)
+var onionEncoding = base32.NewEncoding("abcdefghijklmnopqrstuvwxyz234567").WithPadding(base32.NoPadding)
 
 // TorV3Scheme implements Scheme for Tor v3 .onion addresses.
 type TorV3Scheme struct{}
@@ -27,6 +28,10 @@ type TorV3Scheme struct{}
 func (TorV3Scheme) Network() Network   { return NetworkTorV3 }
 func (TorV3Scheme) Suffix() string     { return ".onion" }
 func (TorV3Scheme) MaxPrefixLen() int  { return 56 }
+
+// Endings follows from the version, 3, in the last byte of the address. Before
+// its 8 bits, the last two characters have room for 2 bits of the checksum.
+func (TorV3Scheme) Endings() []string { return []string{"ad", "id", "qd", "yd"} }
 
 // SupportsGPU reports whether Tor v3 GPU acceleration (OpenCL Ed25519) is available.
 func (TorV3Scheme) SupportsGPU() bool { return gpu.TorGPUAvailable() }
@@ -130,7 +135,7 @@ func (c *TorV3Candidate) Address() string {
 	payload[33] = checksum[1]
 	payload[34] = 0x03 // version
 
-	return strings.ToLower(onionEncoding.EncodeToString(payload[:]))
+	return onionEncoding.EncodeToString(payload[:])
 }
 
 // FullAddress returns the complete .onion address.
@@ -165,8 +170,12 @@ const TorV3BatchSize = 512
 // base32 stream) and the checksum.
 const maxFastPrefix = 49
 
+// torV3ContainsLen is how many characters of the address a MatchContains search
+// looks at: those of the first 30 bytes of the public key, for the same reason.
+const torV3ContainsLen = 48
+
 // TorV3Searcher walks consecutive keys from a candidate, checking each against
-// a set of prefixes.
+// a set of patterns.
 //
 // Turning a curve point into public key bytes needs a field inversion, which
 // costs far more than stepping to the next point. The searcher steps through a
@@ -174,22 +183,30 @@ const maxFastPrefix = 49
 // single inversion (Montgomery's trick).
 type TorV3Searcher struct {
 	cand     *TorV3Candidate
-	prefixes []string
-	fast     []destination.PrefixBits // prefixes cut to maxFastPrefix characters
+	patterns []string
+	mode     MatchMode
+	fast     []destination.PrefixBits // for MatchPrefix: patterns cut to maxFastPrefix characters
+	match    func(addr []byte) bool   // for the other modes
+	checksum hash.Hash                // for MatchSuffix, reused for every key
 
 	batchScalar *edwards25519.Scalar // scalar = TorV3BatchSize
 
-	// Per-batch scratch: each point's Y and Z, and the running product of the Zs
-	y, z, prod [TorV3BatchSize]field.Element
-	hits       []int
+	// Per-batch scratch: each point's X, Y and Z, and the running product of the Zs
+	x, y, z, prod [TorV3BatchSize]field.Element
+	hits          []int
 }
 
 // NewSearcher prepares a search from c's current key for any of the given
-// lowercase prefixes. The searcher advances c as it goes.
-func (c *TorV3Candidate) NewSearcher(prefixes []string) *TorV3Searcher {
-	s := &TorV3Searcher{cand: c, prefixes: prefixes}
-	for _, p := range prefixes {
-		s.fast = append(s.fast, destination.NewPrefixBits(p[:min(len(p), maxFastPrefix)]))
+// lowercase patterns. The searcher advances c as it goes.
+func (c *TorV3Candidate) NewSearcher(patterns []string, mode MatchMode) *TorV3Searcher {
+	s := &TorV3Searcher{cand: c, patterns: patterns, mode: mode}
+	if mode == MatchPrefix {
+		for _, p := range patterns {
+			s.fast = append(s.fast, destination.NewPrefixBits(p[:min(len(p), maxFastPrefix)]))
+		}
+	} else {
+		s.match = mode.matcher(patterns)
+		s.checksum = sha3.New256()
 	}
 	var buf [32]byte
 	binary.LittleEndian.PutUint64(buf[:8], TorV3BatchSize)
@@ -198,8 +215,8 @@ func (c *TorV3Candidate) NewSearcher(prefixes []string) *TorV3Searcher {
 }
 
 // Next checks the next TorV3BatchSize keys and advances the candidate past
-// them. It returns an independent candidate for each key whose address starts
-// with one of the prefixes.
+// them. It returns an independent candidate for each key whose address has one
+// of the patterns.
 func (s *TorV3Searcher) Next() []*TorV3Candidate {
 	c := s.cand
 	start := *c
@@ -208,6 +225,9 @@ func (s *TorV3Searcher) Next() []*TorV3Candidate {
 	// Step through the batch, recording each point before moving on
 	X, Y, Z, T := c.point.ExtendedCoordinates()
 	for i := 0; i < TorV3BatchSize; i++ {
+		if s.mode == MatchSuffix {
+			s.x[i].Set(X)
+		}
 		s.y[i].Set(Y)
 		s.z[i].Set(Z)
 		if i == 0 {
@@ -220,7 +240,10 @@ func (s *TorV3Searcher) Next() []*TorV3Candidate {
 
 	// Walk back, peeling one 1/Z off the inverted product at a time
 	s.hits = s.hits[:0]
-	var inv, zinv, y field.Element
+	var inv, zinv, x, y field.Element
+	payload := [35]byte{34: 0x03}
+	var text [56]byte
+	var sum [32]byte
 	inv.Invert(&s.prod[TorV3BatchSize-1])
 	for i := TorV3BatchSize - 1; i >= 0; i-- {
 		if i > 0 {
@@ -230,13 +253,33 @@ func (s *TorV3Searcher) Next() []*TorV3Candidate {
 			zinv.Set(&inv)
 		}
 		// The public key is the affine y with x's sign in the top bit of the
-		// last byte, which no fast prefix reaches
+		// last byte, which only a suffix can reach
 		pub := y.Multiply(&s.y[i], &zinv).Bytes()
-		for j := range s.fast {
-			if s.fast[j].Match(pub) {
-				s.hits = append(s.hits, i)
-				break
+		hit := false
+		switch s.mode {
+		case MatchPrefix:
+			for j := range s.fast {
+				if s.fast[j].Match(pub) {
+					hit = true
+					break
+				}
 			}
+		case MatchContains:
+			onionEncoding.Encode(text[:], pub[:30])
+			hit = s.match(text[:torV3ContainsLen])
+		case MatchSuffix:
+			pub[31] |= byte(x.Multiply(&s.x[i], &zinv).IsNegative() << 7)
+			copy(payload[:], pub)
+			s.checksum.Reset()
+			s.checksum.Write(checksumPrefix)
+			s.checksum.Write(payload[:32])
+			s.checksum.Write(payload[34:])
+			copy(payload[32:34], s.checksum.Sum(sum[:0]))
+			onionEncoding.Encode(text[:], payload[:])
+			hit = s.match(text[:])
+		}
+		if hit {
+			s.hits = append(s.hits, i)
 		}
 	}
 
@@ -254,8 +297,8 @@ func (s *TorV3Searcher) Next() []*TorV3Candidate {
 		m.scalar = edwards25519.NewScalar().Set(&startScalar)
 		m.AdvanceBy(uint64(s.hits[k]))
 		addr := m.Address()
-		for _, p := range s.prefixes {
-			if strings.HasPrefix(addr, p) {
+		for _, p := range s.patterns {
+			if s.mode.Index(addr, p) >= 0 {
 				matches = append(matches, &m)
 				break
 			}
@@ -379,11 +422,13 @@ func (c *TorV3Candidate) ExpandedPrivateKey() ed25519.PrivateKey {
 	return priv
 }
 
+var checksumPrefix = []byte(".onion checksum")
+
 // torV3Checksum computes the 2-byte checksum for a Tor v3 onion address.
 func torV3Checksum(pubkey []byte) [2]byte {
 	// SHA3-256(".onion checksum" | pubkey | version)
 	h := sha3.New256()
-	h.Write([]byte(".onion checksum"))
+	h.Write(checksumPrefix)
 	h.Write(pubkey[:32])
 	h.Write([]byte{0x03})
 	sum := h.Sum(nil)

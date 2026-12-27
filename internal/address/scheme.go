@@ -46,6 +46,9 @@ type Scheme interface {
 	ValidatePrefix(prefix string) error
 	EstimateAttempts(prefixLen int) float64
 	MaxPrefixLen() int
+	// Endings lists what the addresses can end in, before the suffix. All are
+	// of the same length and as likely.
+	Endings() []string
 	NewCandidate() (Candidate, error)
 	SupportsGPU() bool
 }

@@ -220,6 +220,37 @@ func (s *Searcher) confirm(counter uint64) bool {
 	return false
 }
 
+// AddressSearcher checks the whole address of each counter, for searches that
+// are not about how it starts. It is a good deal slower than Searcher.
+type AddressSearcher struct {
+	dest  *Destination
+	hash  stdHash
+	match func(addr []byte) bool
+	addr  [addressLen]byte
+}
+
+const addressLen = (sha256.Size*8 + 4) / 5
+
+// NewAddressSearcher prepares a search of d for addresses that match accepts.
+// The bytes of d outside the counter must not change while it is in use.
+func (d *Destination) NewAddressSearcher(match func(addr []byte) bool) *AddressSearcher {
+	s := &AddressSearcher{dest: d, match: match}
+	s.hash.init(d)
+	return s
+}
+
+// Find is like Searcher.Find.
+func (s *AddressSearcher) Find(start uint64, n int) (counter uint64, found bool) {
+	for i := range uint64(n) {
+		b32Encoding.Encode(s.addr[:], s.hash.full(start+i))
+		if s.match(s.addr[:]) {
+			s.dest.SetCounter(start + i)
+			return start + i, true
+		}
+	}
+	return 0, false
+}
+
 // PrefixBits is a base32 prefix as a bit pattern over the leading bytes of the
 // encoded data, so those bytes can be tested without encoding them. It covers
 // up to 32 bytes.

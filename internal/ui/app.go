@@ -55,9 +55,11 @@ type state struct {
 	showSavePrompt   bool
 	savePromptAction string // "close", "switch_i2p", "switch_tor"
 
-	// Network
-	network address.Network
-	scheme  address.Scheme
+	// Network & match mode
+	network   address.Network
+	scheme    address.Scheme
+	matchMode address.MatchMode
+	resMode   address.MatchMode // mode the current results were searched with
 
 	// Folder keys are saved in; "" means the default one (see defaultKeysDir)
 	keysDir        string
@@ -115,6 +117,7 @@ func Run(w *app.Window) error {
 		cores:        last.cores,
 		network:      last.network,
 		scheme:       initScheme,
+		matchMode:    last.match,
 		endless:      last.endless,
 		soundEnabled: last.sound,
 		autoSave:     last.autoSave,
@@ -314,6 +317,18 @@ func Run(w *app.Window) error {
 				}
 			}
 
+			// Handle match mode selector (Prefix / Suffix / Contains)
+			if !s.running {
+				for i := range c.modeBtns {
+					if mode := address.MatchMode(i); c.modeBtns[i].Clicked(gtx) && s.matchMode != mode {
+						s.mu.Lock()
+						s.matchMode = mode
+						s.mu.Unlock()
+						s.updateEstimate()
+					}
+				}
+			}
+
 			// Handle network selector
 			if !s.running {
 				if c.netI2PBtn.Clicked(gtx) && s.network != address.NetworkI2P {
@@ -358,7 +373,7 @@ func Run(w *app.Window) error {
 			}
 
 			// Sync GPU toggle (only relevant for GPU-capable schemes)
-			if !s.running && s.gpuAvailable && s.scheme.SupportsGPU() && c.gpuToggle.Value != s.useGPU {
+			if !s.running && s.gpuAvailable && address.SupportsGPU(s.scheme, s.matchMode) && c.gpuToggle.Value != s.useGPU {
 				s.useGPU = c.gpuToggle.Value
 				s.updateEstimate()
 			}
@@ -455,13 +470,18 @@ func Run(w *app.Window) error {
 
 // --- State methods ---
 
+// validate returns why the search cannot find an address for pattern, or nil.
+func (s *state) validate(pattern string) error {
+	return address.ValidatePattern(s.scheme, pattern, s.matchMode)
+}
+
 // combinedAttempts returns the expected number of attempts to match ANY of the
-// configured valid prefixes, accounting for their combined hit probability and
-// excluding prefixes already covered by a shorter configured prefix.
+// configured valid patterns, accounting for their combined hit probability and
+// excluding patterns already covered by a shorter one.
 func (s *state) combinedAttempts() float64 {
 	var valid []string
 	for _, p := range s.prefixes {
-		if s.scheme.ValidatePrefix(p) == nil {
+		if s.validate(p) == nil {
 			valid = append(valid, p)
 		}
 	}
@@ -469,7 +489,7 @@ func (s *state) combinedAttempts() float64 {
 	for _, p := range valid {
 		covered := false
 		for _, other := range valid {
-			if len(other) < len(p) && strings.HasPrefix(p, other) {
+			if len(other) < len(p) && s.matchMode.Index(p, other) >= 0 {
 				covered = true
 				break
 			}
@@ -477,7 +497,7 @@ func (s *state) combinedAttempts() float64 {
 		if covered {
 			continue
 		}
-		a := s.scheme.EstimateAttempts(len(p))
+		a := address.EstimateAttempts(s.scheme, p, s.matchMode)
 		if a > 0 {
 			totalProb += 1.0 / a
 		}
@@ -523,8 +543,8 @@ func (s *state) updateEstimate() {
 
 	maxAttempts := 0.0
 	for _, p := range s.prefixes {
-		if s.scheme.ValidatePrefix(p) == nil {
-			if a := s.scheme.EstimateAttempts(len(p)); a > maxAttempts {
+		if s.validate(p) == nil {
+			if a := address.EstimateAttempts(s.scheme, p, s.matchMode); a > maxAttempts {
 				maxAttempts = a
 			}
 		}
@@ -554,42 +574,49 @@ func (s *state) updateEstimate() {
 // gpuOn reports whether the GPU takes part in the running search or, if there is
 // none, whether it will in the next one, which tries it again after a failure.
 func (s *state) gpuOn() bool {
-	return s.useGPU && s.gpuAvailable && s.scheme.SupportsGPU() && !(s.running && s.gpuFailed)
+	return s.useGPU && s.gpuAvailable && address.SupportsGPU(s.scheme, s.matchMode) && !(s.running && s.gpuFailed)
 }
 
 // speedKey identifies a search setup for remembering its measured speed.
 func (s *state) speedKey() string {
+	if s.matchMode != address.MatchPrefix {
+		return fmt.Sprintf("%s/%d/%s", s.scheme.Network(), s.cores, s.matchMode)
+	}
 	return fmt.Sprintf("%s/%d/%t", s.scheme.Network(), s.cores, s.gpuOn())
 }
 
 // defaultSpeed guesses keys/sec for a setup that has not been measured yet.
 // The figures come from an Apple M4 (4 performance + 6 efficiency cores).
 func (s *state) defaultSpeed() float64 {
-	gpuOn := s.gpuOn()
-	cores := float64(s.cores)
-	switch s.scheme.Network() {
-	case address.NetworkTorV3:
-		speed := 4_200_000 * cores
-		if gpuOn {
-			speed += 140_000_000
-		}
-		return speed
-	default:
-		speed := 21_000_000 * cores
-		if gpuOn {
-			speed += 490_000_000
-		}
-		return speed
+	perCore := map[address.Network]map[address.MatchMode]float64{
+		address.NetworkI2P: {
+			address.MatchPrefix:   21_000_000,
+			address.MatchSuffix:   8_000_000,
+			address.MatchContains: 6_500_000,
+		},
+		address.NetworkTorV3: {
+			address.MatchPrefix:   4_200_000,
+			address.MatchSuffix:   1_800_000,
+			address.MatchContains: 3_300_000,
+		},
 	}
+	network := s.scheme.Network()
+	speed := perCore[network][s.matchMode] * float64(s.cores)
+	if s.gpuOn() && network == address.NetworkTorV3 {
+		speed += 140_000_000
+	} else if s.gpuOn() {
+		speed += 490_000_000
+	}
+	return speed
 }
 
 func (s *state) start(w *app.Window) {
-	// Validate all prefixes
+	// Validate all patterns
 	if len(s.prefixes) == 0 {
 		return
 	}
 	for _, p := range s.prefixes {
-		if s.scheme.ValidatePrefix(p) != nil {
+		if s.validate(p) != nil {
 			return
 		}
 	}
@@ -607,6 +634,7 @@ func (s *state) start(w *app.Window) {
 	s.gpuFailed = false // it gets another chance
 	s.gen = nil         // what the last search still sends no longer counts
 	s.matchPrefixes = append([]string(nil), s.prefixes...)
+	s.resMode = s.matchMode
 	s.mu.Unlock()
 	s.updateEstimate()
 
@@ -616,7 +644,7 @@ func (s *state) start(w *app.Window) {
 	if s.gpuDevice >= 0 && s.gpuDevice < len(s.gpuDevices) {
 		gpuDeviceIndex = s.gpuDevices[s.gpuDevice].Index
 	}
-	gen := generator.New(s.scheme, s.prefixes, s.cores, s.useGPU, gpuDeviceIndex)
+	gen := generator.New(s.scheme, s.prefixes, s.matchMode, s.cores, s.useGPU, gpuDeviceIndex)
 	speedKey := s.speedKey()
 	soundEnabled := s.soundEnabled
 	network := s.network

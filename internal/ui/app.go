@@ -70,7 +70,7 @@ type state struct {
 	gpuDevices   []gpu.Device
 	useGPU       bool
 	gpuDevice    int
-	gpuFailed    bool // the GPU stopped during the last search
+	gpuFailed    bool // the GPU stopped during this search
 
 	// Measured keys/sec per search setup (see speedKey), persisted in the config
 	speeds map[string]float64
@@ -571,9 +571,10 @@ func (s *state) updateEstimate() {
 	s.mu.Unlock()
 }
 
-// gpuOn reports whether the GPU takes part in the search.
+// gpuOn reports whether the GPU takes part in the running search or, if there is
+// none, whether it will in the next one, which tries it again after a failure.
 func (s *state) gpuOn() bool {
-	return s.useGPU && s.gpuAvailable && address.SupportsGPU(s.scheme, s.matchMode) && !s.gpuFailed
+	return s.useGPU && s.gpuAvailable && address.SupportsGPU(s.scheme, s.matchMode) && !(s.running && s.gpuFailed)
 }
 
 // speedKey identifies a search setup for remembering its measured speed.
@@ -631,6 +632,7 @@ func (s *state) start(w *app.Window) {
 	s.lastResult = nil
 	s.saved = false
 	s.gpuFailed = false // it gets another chance
+	s.gen = nil         // what the last search still sends no longer counts
 	s.matchPrefixes = append([]string(nil), s.prefixes...)
 	s.resMode = s.matchMode
 	s.mu.Unlock()
@@ -655,6 +657,7 @@ func (s *state) start(w *app.Window) {
 	s.searchDone = searchDone
 	s.mu.Unlock()
 
+	started := time.Now()
 	resultCh, statsCh := gen.Start(ctx)
 
 	go func() {
@@ -663,14 +666,18 @@ func (s *state) start(w *app.Window) {
 		gpuFailed := false
 		for stats := range statsCh {
 			s.mu.Lock()
-			if err := gen.GPUError(); err != nil && !gpuFailed && s.gen == gen && s.running {
+			if s.gen != gen {
+				s.mu.Unlock()
+				continue
+			}
+			if err := gen.GPUError(); err != nil && !gpuFailed && s.running {
 				gpuFailed = true
 				s.gpuFailed = true
 				s.status = "Searching on the CPU only, the GPU stopped: " + err.Error()
 				// What comes next is the speed of another setup, once the
 				// average no longer includes the GPU
 				speedKey = s.speedKey()
-				settledAt = stats.Elapsed + 2*time.Second
+				settledAt = time.Since(started) + 2*time.Second
 			}
 			s.speed = formatNumber(stats.KeysPerSec)
 			s.elapsed = formatDuration(stats.Elapsed)

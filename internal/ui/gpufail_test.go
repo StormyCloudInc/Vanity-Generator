@@ -68,6 +68,10 @@ func TestGPUFailsBesideCPU(t *testing.T) {
 	if s.running || s.status != "Stopped" {
 		t.Errorf("after stopping: running = %t, status %q", s.running, s.status)
 	}
+	// The next search tries the GPU again, so that is the one to estimate
+	if key := s.speedKey(); key != withGPU {
+		t.Errorf("after stopping the estimate is for %s, want %s", key, withGPU)
+	}
 }
 
 // Without any worker left the search is over, and can be started again.

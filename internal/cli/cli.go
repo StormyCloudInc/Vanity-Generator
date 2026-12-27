@@ -212,6 +212,13 @@ func Run(args []string, stdout, stderr io.Writer) int {
 
 	status := newProgress(stderr)
 	found, failed, gpuFailed := 0, false, false
+	checkGPU := func() {
+		if err := gen.GPUError(); err != nil && !gpuFailed && o.cores > 0 {
+			gpuFailed = true
+			status.clear()
+			fmt.Fprintf(stderr, "warning: the GPU stopped, searching on the CPU only: %v\n", err)
+		}
+	}
 search:
 	for {
 		select {
@@ -220,11 +227,7 @@ search:
 				stats = nil
 				continue
 			}
-			if err := gen.GPUError(); err != nil && !gpuFailed && o.cores > 0 {
-				gpuFailed = true
-				status.clear()
-				fmt.Fprintf(stderr, "warning: the GPU stopped, searching on the CPU only: %v\n", err)
-			}
+			checkGPU()
 			status.update(st)
 		case res, ok := <-results:
 			status.clear()
@@ -242,6 +245,7 @@ search:
 				fmt.Fprintf(stderr, "Stopped with %d match(es)\n", found)
 				break search
 			}
+			checkGPU() // this match may come before the next stats
 			path := filepath.Join(o.out, res.Address)
 			if scheme.Network() == address.NetworkI2P {
 				path += ".dat"

@@ -5,6 +5,8 @@ package destination
 /*
 #include <arm_neon.h>
 
+#define BATCH_SIZE 256
+
 // SHA-256 round constants.
 static const uint32_t K[64] = {
 	0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -23,73 +25,93 @@ static inline void rounds(uint32x4_t *a, uint32x4_t *e, uint32x4_t kw) {
     *e = vsha256h2q_u32(*e, prev, kw);
 }
 
-// Each vector contains four consecutive schedule words. Keep multiple
-// independent hashes in flight to hide the latency of SHA256H/H2.
+// Keep multiple independent hashes in flight to hide the latency of
+// SHA256H/H2.
 #define LANES 2
-#define BATCH_SIZE 128
+#define EACH for (int j = 0; j < LANES; j++)
+#define UNROLL _Pragma("clang loop unroll(full)")
 _Static_assert(BATCH_SIZE % LANES == 0, "incomplete SHA-256 batch");
 
-static void hashBatch(const uint32_t *p, uint64_t start, uint8_t *out) {
+// Each vector contains four consecutive schedule words, for four rounds. p is
+// the search template; the counter is in the second vector of the first block.
+static void hashBatch(const uint32_t *p, uint64_t start, uint32_t *h0, uint32_t *h1) {
+    uint32x4_t k[16], last[16];
+    for (int i = 0; i < 16; i++) k[i] = vld1q_u32(K+4*i);
+
     // The final block is identical for all counters. Fold in K once.
-    uint32x4_t last[16];
     for (int i = 0; i < 4; i++) last[i] = vld1q_u32(p+24+4*i);
     for (int i = 4; i < 16; i++)
         last[i] = vsha256su1q_u32(vsha256su0q_u32(last[i-4],last[i-3]),last[i-2],last[i-1]);
-    for (int i = 0; i < 16; i++) last[i] += vld1q_u32(K+4*i);
+    for (int i = 0; i < 16; i++) last[i] += k[i];
 
-    uint32x4_t midA = vld1q_u32(p), midE = vld1q_u32(p+4);
+    // So are the first four rounds, and the schedule up to word 19
+    const uint32x4_t midA = vld1q_u32(p), midE = vld1q_u32(p+4);
+    const uint32x4_t w0 = vld1q_u32(p+8), w1 = vld1q_u32(p+12), w2 = vld1q_u32(p+16), w3 = vld1q_u32(p+20);
+    const uint32x4_t w4 = vsha256su1q_u32(vsha256su0q_u32(w0, w1), w2, w3);
+    const uint32x4_t part6 = vsha256su0q_u32(w2, w3), part7 = vsha256su0q_u32(w3, w4);
+    const uint32x4_t kw2 = w2+k[2], kw3 = w3+k[3], kw4 = w4+k[4];
+    uint32x4_t startA = midA, startE = midE;
+    rounds(&startA, &startE, w0+k[0]);
+
     for (int i = 0; i < BATCH_SIZE; i += LANES) {
-        uint32x4_t a[LANES], e[LANES], w[LANES][4], saveA[LANES], saveE[LANES];
-        for (int j = 0; j < LANES; j++) {
-            a[j] = midA; e[j] = midE;
-            for (int t = 0; t < 4; t++) w[j][t] = vld1q_u32(p+8+4*t);
+        uint32x4_t a[LANES], e[LANES], w[LANES][4], save[LANES];
+        UNROLL EACH {
             uint64_t n = start + i + j;
-            w[j][1][2] = n >> 32;
-            w[j][1][3] = (uint32_t)n;
+            w[j][1] = vcombine_u32(vget_low_u32(w1), vcreate_u32(n << 32 | n >> 32));
+            a[j] = startA; e[j] = startE;
         }
-        #pragma clang loop unroll(full)
-        for (int t = 0; t < 16; t++) {
-            for (int j = 0; j < LANES; j++) {
+        UNROLL EACH rounds(&a[j], &e[j], w[j][1]+k[1]);
+        UNROLL EACH rounds(&a[j], &e[j], kw2);
+        UNROLL EACH rounds(&a[j], &e[j], kw3);
+        UNROLL EACH rounds(&a[j], &e[j], kw4);
+        UNROLL EACH {
+            w[j][1] = vsha256su1q_u32(vsha256su0q_u32(w[j][1], w2), w3, w4);
+            rounds(&a[j], &e[j], w[j][1]+k[5]);
+        }
+        UNROLL EACH {
+            w[j][2] = vsha256su1q_u32(part6, w4, w[j][1]);
+            rounds(&a[j], &e[j], w[j][2]+k[6]);
+        }
+        UNROLL EACH {
+            w[j][3] = vsha256su1q_u32(part7, w[j][1], w[j][2]);
+            rounds(&a[j], &e[j], w[j][3]+k[7]);
+            w[j][0] = w4;
+        }
+        // From here on expand four new words in place in the rolling schedule
+        UNROLL for (int t = 8; t < 16; t++) {
+            UNROLL EACH {
                 uint32x4_t *v = w[j];
-                // Expand four new words in place in the rolling schedule.
-                if (t >= 4) {
-                    uint32x4_t partial = vsha256su0q_u32(v[t%4], v[(t+1)%4]);
-                    v[t%4] = vsha256su1q_u32(partial, v[(t+2)%4], v[(t+3)%4]);
-                }
-                rounds(&a[j], &e[j], v[t%4]+vld1q_u32(K+4*t));
+                uint32x4_t partial = vsha256su0q_u32(v[t%4], v[(t+1)%4]);
+                v[t%4] = vsha256su1q_u32(partial, v[(t+2)%4], v[(t+3)%4]);
+                rounds(&a[j], &e[j], v[t%4]+k[t]);
             }
         }
-        for (int j = 0; j < LANES; j++) {
-            a[j] += midA; e[j] += midE;
-            saveA[j] = a[j]; saveE[j] = e[j];
-        }
-        #pragma clang loop unroll(full)
-        for (int t = 0; t < 16; t++)
-            for (int j = 0; j < LANES; j++) rounds(&a[j], &e[j], last[t]);
-        for (int j = 0; j < LANES; j++) {
-            vst1q_u8(out+32*(i+j), vrev32q_u8(vreinterpretq_u8_u32(a[j]+saveA[j])));
-            vst1q_u8(out+32*(i+j)+16, vrev32q_u8(vreinterpretq_u8_u32(e[j]+saveE[j])));
+
+        // Only the two leading words of the result are needed
+        UNROLL EACH { a[j] += midA; e[j] += midE; save[j] = a[j]; }
+        UNROLL for (int t = 0; t < 15; t++)
+            UNROLL EACH rounds(&a[j], &e[j], last[t]);
+        UNROLL EACH {
+            a[j] = vsha256hq_u32(a[j], e[j], last[15]) + save[j];
+            h0[i+j] = a[j][0];
+            h1[i+j] = a[j][1];
         }
     }
 }
 */
 import "C"
 
-// A sequential search pays for one cgo call per batch. Unsigned subtraction
-// in digest also handles a batch spanning the end of the counter range.
+// Fails to compile if the batch sizes of the two languages differ
+var _ [batchSize]struct{} = [C.BATCH_SIZE]struct{}{}
+
+// searchHash hashes a batch with the processor's SHA-256 instructions, so
+// that a search pays for one cgo call per batch.
 type searchHash struct {
-	tmpl  [40]uint32
-	first uint64
-	ready bool
-	sums  [C.BATCH_SIZE][32]byte
+	tmpl [40]uint32
 }
 
 func (s *searchHash) init(d *Destination) { s.tmpl = d.SearchTemplate() }
 
-func (s *searchHash) digest(_ *Destination, counter uint64) []byte {
-	if !s.ready || counter-s.first >= uint64(len(s.sums)) {
-		s.first, s.ready = counter, true
-		C.hashBatch((*C.uint32_t)(&s.tmpl[0]), C.uint64_t(counter), (*C.uint8_t)(&s.sums[0][0]))
-	}
-	return s.sums[counter-s.first][:]
+func (s *searchHash) heads(start uint64, out *heads) {
+	C.hashBatch((*C.uint32_t)(&s.tmpl[0]), C.uint64_t(start), (*C.uint32_t)(&out.h0[0]), (*C.uint32_t)(&out.h1[0]))
 }

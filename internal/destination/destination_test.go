@@ -4,37 +4,71 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"math/bits"
+	"slices"
 	"strings"
 	"testing"
 )
 
-// The searcher must agree with hashing the whole destination.
+// The searcher must find exactly the counters whose address has a prefix.
 func TestSearcherMatchesFullHash(t *testing.T) {
 	d, err := NewRandom()
 	if err != nil {
 		t.Fatal(err)
 	}
-	prefixes := []string{"a", "7", "qq", "b2"}
-	s := d.NewSearcher(prefixes)
+	full := *d
+	for _, prefixes := range [][]string{{"a", "7", "qq", "b2"}, {"zz"}, {"m1", "abc", "x"}} {
+		s := d.NewSearcher(prefixes)
 
-	matches := 0
-	for counter := uint64(0); counter < 20000; counter++ {
-		got := s.Check(counter)
+		// Calls of a length that is not a multiple of the batch, across a
+		// change of the counter's high half
+		const start, total, perCall = 1<<32 - 10000, 20000, 1000
+		matches := 0
+		next, found := uint64(start), false
+		callEnd := next
+		for counter := uint64(start); counter < start+total; counter++ {
+			if !found && counter == callEnd {
+				next, found = s.Find(counter, perCall)
+				callEnd = counter + perCall
+			}
 
-		addr := d.B32Address()
-		want := false
-		for _, p := range prefixes {
-			want = want || strings.HasPrefix(addr, p)
+			full.SetCounter(counter)
+			addr := full.B32Address()
+			want := slices.ContainsFunc(prefixes, func(p string) bool { return strings.HasPrefix(addr, p) })
+			if got := found && next == counter; got != want {
+				t.Fatalf("prefixes %q, counter %#x: found = %v, address %s", prefixes, counter, got, addr)
+			}
+			if want {
+				if d.Raw != full.Raw {
+					t.Fatalf("counter %#x: destination not left at the match", counter)
+				}
+				matches++
+				found, callEnd = false, counter+1
+			}
 		}
-		if got != want {
-			t.Fatalf("counter %d: Check = %v, address %s", counter, got, addr)
-		}
-		if got {
-			matches++
+		if matches == 0 {
+			t.Fatalf("prefixes %q: no matches in %d attempts", prefixes, total)
 		}
 	}
-	if matches == 0 {
-		t.Fatal("no matches in 20000 attempts; expected about 1300")
+}
+
+// Prefixes that reach past the leading 64 bits are compared in full.
+func TestSearcherLongPrefix(t *testing.T) {
+	d, err := NewRandom()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const at = 12345
+	d.SetCounter(at)
+	addr := d.B32Address()
+	wrong := byte('a')
+	if addr[19] == wrong {
+		wrong = 'b'
+	}
+	if c, ok := d.NewSearcher([]string{addr[:19] + string(wrong)}).Find(0, 20000); ok {
+		t.Errorf("counter %d found for a prefix that differs in character 20", c)
+	}
+	if c, ok := d.NewSearcher([]string{addr[:20]}).Find(0, 20000); !ok || c != at {
+		t.Errorf("Find = %d, %v, want %d", c, ok, at)
 	}
 }
 

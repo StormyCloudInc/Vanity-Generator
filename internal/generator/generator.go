@@ -244,42 +244,37 @@ func (g *Generator) i2pWorker(ctx context.Context, workerID int, totalChecked *a
 
 	baseCounter := uint64(workerID) << 48
 	counter := baseCounter
-	batchSize := uint64(1024)
-	localChecked := uint64(0)
+	const batchSize = 1024
 
 	for {
-		if localChecked%batchSize == 0 {
-			totalChecked.Add(localChecked)
-			localChecked = 0
-			select {
-			case <-ctx.Done():
-				return
-			default:
-			}
+		select {
+		case <-ctx.Done():
+			return
+		default:
 		}
 
-		if search.Check(counter) {
-			totalChecked.Add(localChecked + 1)
-			localChecked = 0
-			sendResult(ctx, resultCh, Result{
-				Candidate: i2pCand,
-				Address:   i2pCand.FullAddress(),
-				Attempts:  totalChecked.Load(),
-				Duration:  time.Since(startTime),
-			})
-			// Generate fresh candidate for next match
-			newCand, err := g.scheme.NewCandidate()
-			if err != nil {
-				return
-			}
-			i2pCand = newCand.(*address.I2PCandidate)
-			search = i2pCand.Dest.NewSearcher(g.prefixes)
-			counter = baseCounter // reset counter for new candidate
+		match, found := search.Find(counter, batchSize)
+		if !found {
+			totalChecked.Add(batchSize)
+			counter += batchSize
 			continue
 		}
 
-		counter++
-		localChecked++
+		totalChecked.Add(match - counter + 1)
+		sendResult(ctx, resultCh, Result{
+			Candidate: i2pCand,
+			Address:   i2pCand.FullAddress(),
+			Attempts:  totalChecked.Load(),
+			Duration:  time.Since(startTime),
+		})
+		// Generate fresh candidate for next match
+		newCand, err := g.scheme.NewCandidate()
+		if err != nil {
+			return
+		}
+		i2pCand = newCand.(*address.I2PCandidate)
+		search = i2pCand.Dest.NewSearcher(g.prefixes)
+		counter = baseCounter // reset counter for new candidate
 	}
 }
 

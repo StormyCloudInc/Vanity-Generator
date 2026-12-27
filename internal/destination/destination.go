@@ -144,13 +144,24 @@ func (d *Destination) midstate() []byte {
 	return state
 }
 
-// Searcher checks counters against a set of prefixes. It hashes the part of
-// the destination before the counter once, so each check only costs the last
-// two SHA-256 blocks.
+// Searcher checks counters against a set of prefixes. It hashes them in
+// batches, and the part of the destination before the counter only once.
 type Searcher struct {
 	dest     *Destination
 	hash     searchHash
+	heads    heads
 	prefixes []PrefixBits
+	leading  []leadingBits
+
+	// One bit for each value of the first 15 bits of a hash, three characters
+	// of the address, set if an address with one of the prefixes can have it.
+	// It rules out nearly all hashes with one lookup.
+	filter [1 << 15 / 32]uint32
+}
+
+// leadingBits is the part of a prefix within the first 64 bits of the hash.
+type leadingBits struct {
+	want, mask uint64
 }
 
 // NewSearcher prepares a search of d for any of the given lowercase prefixes.
@@ -158,19 +169,51 @@ type Searcher struct {
 func (d *Destination) NewSearcher(prefixes []string) *Searcher {
 	s := &Searcher{dest: d}
 	s.hash.init(d)
-	for _, p := range prefixes {
-		s.prefixes = append(s.prefixes, NewPrefixBits(p))
+	for _, prefix := range prefixes {
+		p := NewPrefixBits(prefix)
+		if p.never {
+			continue
+		}
+		l := leadingBits{binary.BigEndian.Uint64(p.want[:]), binary.BigEndian.Uint64(p.mask[:])}
+		s.prefixes = append(s.prefixes, p)
+		s.leading = append(s.leading, l)
+		for key := l.want >> 49; key <= (l.want|^l.mask)>>49; key++ {
+			s.filter[key/32] |= 1 << (key % 32)
+		}
 	}
 	return s
 }
 
-// Check sets the destination's counter and reports whether its address now
-// starts with one of the prefixes.
-func (s *Searcher) Check(counter uint64) bool {
+// Find checks n counters from start on. If one gives an address that starts
+// with one of the prefixes, it returns the first such counter and leaves the
+// destination set to it.
+func (s *Searcher) Find(start uint64, n int) (counter uint64, found bool) {
+	for done := 0; done < n; done += batchSize {
+		first := start + uint64(done)
+		s.hash.heads(first, &s.heads)
+		for i := range min(n-done, batchSize) {
+			h0 := s.heads.h0[i]
+			if s.filter[h0>>22]>>(h0>>17&31)&1 == 0 {
+				continue
+			}
+			head := uint64(h0)<<32 | uint64(s.heads.h1[i])
+			for _, l := range s.leading {
+				if head&l.mask == l.want && s.confirm(first+uint64(i)) {
+					return first + uint64(i), true
+				}
+			}
+		}
+	}
+	return 0, false
+}
+
+// confirm sets the destination to counter and compares its whole hash with
+// the prefixes.
+func (s *Searcher) confirm(counter uint64) bool {
 	s.dest.SetCounter(counter)
-	sum := s.hash.digest(s.dest, counter)
+	sum := sha256.Sum256(s.dest.Raw[:])
 	for i := range s.prefixes {
-		if s.prefixes[i].Match(sum) {
+		if s.prefixes[i].Match(sum[:]) {
 			return true
 		}
 	}

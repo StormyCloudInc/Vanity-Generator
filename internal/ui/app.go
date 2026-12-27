@@ -55,9 +55,11 @@ type state struct {
 	showSavePrompt   bool
 	savePromptAction string // "close", "switch_i2p", "switch_tor"
 
-	// Network
-	network address.Network
-	scheme  address.Scheme
+	// Network & match mode
+	network   address.Network
+	scheme    address.Scheme
+	matchMode address.MatchMode
+	resMode   address.MatchMode // mode the current results were searched with
 
 	// Folder keys are saved in; "" means the default one (see defaultKeysDir)
 	keysDir        string
@@ -314,6 +316,22 @@ func Run(w *app.Window) error {
 				}
 			}
 
+			// Handle match mode selector (Prefix / Suffix / Contains)
+			if !s.running {
+				if c.modePrefixBtn.Clicked(gtx) && s.matchMode != address.MatchPrefix {
+					s.matchMode = address.MatchPrefix
+					s.updateEstimate()
+				}
+				if c.modeSuffixBtn.Clicked(gtx) && s.matchMode != address.MatchSuffix {
+					s.matchMode = address.MatchSuffix
+					s.updateEstimate()
+				}
+				if c.modeContainsBtn.Clicked(gtx) && s.matchMode != address.MatchContains {
+					s.matchMode = address.MatchContains
+					s.updateEstimate()
+				}
+			}
+
 			// Handle network selector
 			if !s.running {
 				if c.netI2PBtn.Clicked(gtx) && s.network != address.NetworkI2P {
@@ -553,12 +571,12 @@ func (s *state) updateEstimate() {
 
 // gpuOn reports whether the GPU takes part in the search.
 func (s *state) gpuOn() bool {
-	return s.useGPU && s.gpuAvailable && s.scheme.SupportsGPU() && !s.gpuFailed
+	return s.useGPU && s.gpuAvailable && s.scheme.SupportsGPU() && s.matchMode == address.MatchPrefix && !s.gpuFailed
 }
 
 // speedKey identifies a search setup for remembering its measured speed.
 func (s *state) speedKey() string {
-	return fmt.Sprintf("%s/%d/%t", s.scheme.Network(), s.cores, s.gpuOn())
+	return fmt.Sprintf("%s/%s/%d/%t", s.scheme.Network(), s.matchMode, s.cores, s.gpuOn())
 }
 
 // defaultSpeed guesses keys/sec for a setup that has not been measured yet.
@@ -605,6 +623,7 @@ func (s *state) start(w *app.Window) {
 	s.saved = false
 	s.gpuFailed = false // it gets another chance
 	s.matchPrefixes = append([]string(nil), s.prefixes...)
+	s.resMode = s.matchMode
 	s.mu.Unlock()
 	s.updateEstimate()
 
@@ -614,7 +633,7 @@ func (s *state) start(w *app.Window) {
 	if s.gpuDevice >= 0 && s.gpuDevice < len(s.gpuDevices) {
 		gpuDeviceIndex = s.gpuDevices[s.gpuDevice].Index
 	}
-	gen := generator.New(s.scheme, s.prefixes, s.cores, s.useGPU, gpuDeviceIndex)
+	gen := generator.NewWithOptions(s.scheme, s.prefixes, s.matchMode, s.cores, s.useGPU, []int{gpuDeviceIndex})
 	speedKey := s.speedKey()
 	soundEnabled := s.soundEnabled
 	network := s.network

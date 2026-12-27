@@ -32,6 +32,7 @@ type Stats struct {
 type Generator struct {
 	scheme    address.Scheme
 	prefixes  []string
+	mode      address.MatchMode
 	numCores  int
 	useGPU    bool
 	gpuDevice int
@@ -40,26 +41,48 @@ type Generator struct {
 	mu        sync.Mutex
 }
 
-// New creates a new vanity generator.
+// New creates a new vanity generator in prefix mode.
 func New(scheme address.Scheme, prefixes []string, numCores int, useGPU bool, gpuDevice int) *Generator {
+	return NewWithOptions(scheme, prefixes, address.MatchPrefix, numCores, useGPU, []int{gpuDevice})
+}
+
+// NewWithOptions creates a new vanity generator with a configurable match mode.
+func NewWithOptions(scheme address.Scheme, prefixes []string, mode address.MatchMode, numCores int, useGPU bool, gpuDevices []int) *Generator {
 	lower := make([]string, len(prefixes))
 	for i, p := range prefixes {
 		lower[i] = strings.ToLower(p)
 	}
+	gpuDev := 0
+	if len(gpuDevices) > 0 {
+		gpuDev = gpuDevices[0]
+	}
 	return &Generator{
 		scheme:    scheme,
 		prefixes:  lower,
+		mode:      mode,
 		numCores:  numCores,
 		useGPU:    useGPU,
-		gpuDevice: gpuDevice,
+		gpuDevice: gpuDev,
 	}
 }
 
-// matchesAny checks if addr starts with any of the configured prefixes.
+// matchesAny checks if addr (without network suffix) matches any configured pattern.
 func (g *Generator) matchesAny(addr string) bool {
+	base := strings.TrimSuffix(addr, g.scheme.Suffix())
 	for _, p := range g.prefixes {
-		if strings.HasPrefix(addr, p) {
-			return true
+		switch g.mode {
+		case address.MatchSuffix:
+			if strings.HasSuffix(base, p) {
+				return true
+			}
+		case address.MatchContains:
+			if strings.Contains(base, p) {
+				return true
+			}
+		default:
+			if strings.HasPrefix(base, p) {
+				return true
+			}
 		}
 	}
 	return false
@@ -95,9 +118,9 @@ func (g *Generator) Start(ctx context.Context) (<-chan Result, <-chan Stats) {
 	var workerWg sync.WaitGroup
 	var statsWg sync.WaitGroup
 
-	// Launch GPU worker if enabled and scheme supports it
+	// Launch GPU worker if enabled, scheme supports it, and mode is prefix
 	cpuWorkerOffset := 0
-	if g.useGPU && g.scheme.SupportsGPU() {
+	if g.useGPU && g.mode == address.MatchPrefix && g.scheme.SupportsGPU() {
 		cpuWorkerOffset = 1 // reserve workerID 0 counter space for GPU
 		workerWg.Add(1)
 		go func() {
@@ -332,6 +355,18 @@ func (g *Generator) i2pWorker(ctx context.Context, workerID int, totalChecked *a
 	baseCounter := uint64(workerID) << 48
 	counter := baseCounter
 	const batchSize = 1024
+	find := search.Find
+	if g.mode != address.MatchPrefix {
+		find = func(start uint64, n int) (uint64, bool) {
+			for c := start; c < start+uint64(n); c++ {
+				i2pCand.Dest.SetCounter(c)
+				if g.matchesAny(i2pCand.Address()) {
+					return c, true
+				}
+			}
+			return 0, false
+		}
+	}
 
 	for batch := 1; ; batch++ {
 		select {
@@ -348,7 +383,7 @@ func (g *Generator) i2pWorker(ctx context.Context, workerID int, totalChecked *a
 			runtime.Gosched()
 		}
 
-		match, found := search.Find(counter, batchSize)
+		match, found := find(counter, batchSize)
 		if !found {
 			totalChecked.Add(batchSize)
 			counter += batchSize
@@ -369,6 +404,9 @@ func (g *Generator) i2pWorker(ctx context.Context, workerID int, totalChecked *a
 		}
 		i2pCand = newCand.(*address.I2PCandidate)
 		search = i2pCand.Dest.NewSearcher(g.prefixes)
+		if g.mode == address.MatchPrefix {
+			find = search.Find
+		}
 		counter = baseCounter // reset counter for new candidate
 	}
 }
@@ -383,7 +421,7 @@ func (g *Generator) torV3Worker(ctx context.Context, workerID int, totalChecked 
 	if workerID > 0 {
 		cand.AdvanceBy(uint64(workerID) << 48)
 	}
-	search := cand.NewSearcher(g.prefixes)
+	search := cand.NewSearcherWithMode(g.prefixes, g.mode)
 
 	for batch := 1; ; batch++ {
 		select {

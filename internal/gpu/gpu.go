@@ -86,7 +86,7 @@ func (w *Worker) RunBatch(counterStart uint64) (BatchResult, error) {
 	count := min(w.size, 1<<32-uint64(lo))
 
 	start := time.Now()
-	if err := w.impl.runBatch(&w.params, uint32(count/hashesPerThread), &w.out); err != nil {
+	if err := w.impl.runBatch(&w.params, uint32(count/hashesPerThread()), &w.out); err != nil {
 		return BatchResult{}, err
 	}
 	if elapsed := time.Since(start); !w.fixedSize && count == w.size {

@@ -50,7 +50,7 @@ func newFlags(stderr io.Writer) (*flag.FlagSet, *options) {
 	fs.StringVar(&o.network, "network", "i2p", "network to search: i2p or torv3")
 	fs.StringVar(&o.prefix, "prefix", "", "prefix to search for; several can be given, separated by commas or spaces")
 	fs.IntVar(&o.cores, "cores", runtime.NumCPU(), "number of CPU cores to use; 0 searches on the GPU alone")
-	fs.BoolVar(&o.gpu, "gpu", true, "use the GPU for I2P searches if there is one")
+	fs.BoolVar(&o.gpu, "gpu", true, "use the GPU if there is one that can do the search")
 	fs.IntVar(&o.gpuDevice, "gpu-device", -1, "index of the GPU to use, as -list-gpus shows it; -1 takes the first one")
 	fs.BoolVar(&o.listGPUs, "list-gpus", false, "list the usable GPUs and exit")
 	fs.BoolVar(&o.endless, "endless", false, "keep searching after the first match, until interrupted")
@@ -142,7 +142,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	// by index, or when it would be the only worker.
 	var device *gpu.Device
 	if o.gpuDevice >= 0 && !(o.gpu && scheme.SupportsGPU()) {
-		return usage("-gpu-device needs an I2P search with the GPU on")
+		return usage("-gpu-device needs a search that can use the GPU, with the GPU on")
 	}
 	if o.gpu && scheme.SupportsGPU() {
 		devices, err := gpu.ListDevices()

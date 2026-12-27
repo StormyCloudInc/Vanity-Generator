@@ -56,8 +56,8 @@ func TestUsageErrors(t *testing.T) {
 		{"-prefix hello world", `unexpected argument "world"`},
 		{"-prefix hello -cores -1", "cannot be negative"},
 		{"-prefix hello -cores 0 -gpu=false", "nothing to search with"},
-		{"-prefix hello -cores 0 -network torv3", "nothing to search with"},
-		{"-prefix hello -network torv3 -gpu-device 0", "-gpu-device needs"},
+		{"-prefix hello -cores 0 -network torv3 -gpu=false", "nothing to search with"},
+		{"-prefix hello -network torv3 -gpu=false -gpu-device 0", "-gpu-device needs"},
 		{"-prefix hello -gpu-device 99", "no usable GPU with index 99"},
 		{"-prefix hello -nosuchflag", "flag provided but not defined"},
 	}

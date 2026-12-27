@@ -3,6 +3,7 @@ name: Test GPU Build
 on:
   push:
     branches: ['gpu-support', 'amd-gpu-support', 'faster-i2p-gpu']
+  pull_request:
 
 jobs:
   build-linux-gpu:
@@ -74,7 +75,10 @@ jobs:
           name: gpubench-linux
           path: gpubench
 
+  # Not for pull requests from forks: this runner is our own machine, and they
+  # would run other people's code on it.
   build-macos-gpu:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, macOS]
 
     steps:

@@ -5,6 +5,7 @@ package gpu
 import (
 	"crypto/rand"
 	"encoding/binary"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -84,9 +85,12 @@ func TestTorGPUFindsKey(t *testing.T) {
 		0, 31, 32, 5*torThreadStride + 7, 20000*torThreadStride + 3199,
 		(torThreads - 1) * torThreadStride, (torThreads-1)*torThreadStride + 1600,
 	} {
-		start := randomPoint(t)
-		prefix := torAddress(start, offset, 10)
-		newTorSearch(t, start, prefix).find(t, offset, prefix)
+		// A test of its own, so that its worker is closed before the next one
+		t.Run(fmt.Sprintf("%#x", offset), func(t *testing.T) {
+			start := randomPoint(t)
+			prefix := torAddress(start, offset, 10)
+			newTorSearch(t, start, prefix).find(t, offset, prefix)
+		})
 	}
 }
 
@@ -97,10 +101,12 @@ func TestTorGPURareAmongCommon(t *testing.T) {
 		t.Skip("no GPU device")
 	}
 	for i := range uint64(12) {
-		start := randomPoint(t)
 		offset := (100+2700*i)*torThreadStride + 32*150 + i
-		prefixes := []string{"abc", torAddress(start, offset, 9), "zzzz"}
-		newTorSearch(t, start, prefixes...).find(t, offset, prefixes...)
+		t.Run(fmt.Sprintf("%#x", offset), func(t *testing.T) {
+			start := randomPoint(t)
+			prefixes := []string{"abc", torAddress(start, offset, 9), "zzzz"}
+			newTorSearch(t, start, prefixes...).find(t, offset, prefixes...)
+		})
 	}
 }
 

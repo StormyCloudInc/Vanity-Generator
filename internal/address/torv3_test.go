@@ -3,10 +3,12 @@ package address
 import (
 	"bytes"
 	"encoding/base32"
+	"runtime"
 	"strings"
 	"testing"
 
 	"filippo.io/edwards25519"
+	"github.com/go-i2p/i2p-vanitygen/internal/gpu"
 	"golang.org/x/crypto/sha3"
 )
 
@@ -219,8 +221,12 @@ func TestTorV3SchemeInterface(t *testing.T) {
 	if s.MaxPrefixLen() != 56 {
 		t.Errorf("expected max prefix 56, got %d", s.MaxPrefixLen())
 	}
-	if s.SupportsGPU() {
-		t.Error("Tor v3 search is CPU-bound and should not report GPU support")
+	// Only OpenCL can search for Tor addresses, so this depends on the machine
+	if got, want := s.SupportsGPU(), gpu.TorGPUAvailable(); got != want {
+		t.Errorf("SupportsGPU is %v, but the GPU search reports %v", got, want)
+	}
+	if runtime.GOOS == "darwin" && s.SupportsGPU() {
+		t.Error("there is no GPU search for Tor addresses on macOS")
 	}
 
 	c, err := s.NewCandidate()

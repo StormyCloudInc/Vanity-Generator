@@ -136,7 +136,8 @@ func (g *Generator) Start(ctx context.Context) (<-chan Result, <-chan Stats) {
 			select {
 			case <-ctx.Done():
 				return
-			case now := <-ticker.C:
+			case <-ticker.C:
+				now := time.Now() // the tick is older if this goroutine had to wait
 				checked := totalChecked.Load()
 				elapsed := now.Sub(startTime)
 				oldest := ring[0]

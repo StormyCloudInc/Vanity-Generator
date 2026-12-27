@@ -19,6 +19,7 @@ clEnqueueWriteBuffer
 clEnqueueReadBuffer
 clEnqueueNDRangeKernel
 clFinish
+clFlush
 clReleaseMemObject
 clReleaseKernel
 clReleaseProgram

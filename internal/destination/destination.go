@@ -8,7 +8,6 @@ import (
 	"encoding/base32"
 	"encoding/binary"
 	"fmt"
-	"hash"
 	"os"
 	"strings"
 )
@@ -26,10 +25,14 @@ const (
 	SigTypeEdDSASHA512Ed25519 = 7
 	CryptoTypeElGamal       = 0
 
-	// CounterOffset is where the search counter is stored: in the signing key
-	// padding, at the start of the sixth SHA-256 block. Everything before it
+	// tailOffset is the start of the sixth SHA-256 block. Everything before it
 	// stays fixed during a search, so those five blocks are hashed only once.
-	CounterOffset = 320
+	tailOffset = 320
+
+	// CounterOffset is where the search counter is stored: the last 8 bytes of
+	// the signing key padding. Sitting as late in the sixth block as it can,
+	// it lets a GPU search also skip the first rounds of that block.
+	CounterOffset = EncryptionKeySize + SigningKeyPadding - 8 // 344
 )
 
 const b32Alphabet = "abcdefghijklmnopqrstuvwxyz234567"
@@ -103,13 +106,13 @@ func (d *Destination) FullB32Address() string {
 // SetCounter embeds a counter into the signing key padding to produce a
 // different destination hash without regenerating the Ed25519 signing key.
 func (d *Destination) SetCounter(counter uint64) {
-	binary.LittleEndian.PutUint64(d.Raw[CounterOffset:CounterOffset+8], counter)
+	binary.BigEndian.PutUint64(d.Raw[CounterOffset:CounterOffset+8], counter)
 }
 
 // SearchTemplate describes the destination for a GPU search: the SHA-256 state
-// after the blocks before CounterOffset (8 words), then the remaining two
-// blocks, padded, as big-endian message words (32 words). The counter occupies
-// the first two message words.
+// after the first five blocks (8 words), then the remaining two blocks, padded,
+// as big-endian message words (32 words). The counter is message words 6 and
+// 7, high half first.
 func (d *Destination) SearchTemplate() [40]uint32 {
 	var t [40]uint32
 
@@ -121,7 +124,7 @@ func (d *Destination) SearchTemplate() [40]uint32 {
 
 	// SHA-256 padding: 0x80, zeros, then the message length in bits
 	var tail [128]byte
-	n := copy(tail[:], d.Raw[CounterOffset:])
+	n := copy(tail[:], d.Raw[tailOffset:])
 	tail[n] = 0x80
 	binary.BigEndian.PutUint64(tail[120:], DestinationSize*8)
 	for i := 0; i < 32; i++ {
@@ -130,10 +133,10 @@ func (d *Destination) SearchTemplate() [40]uint32 {
 	return t
 }
 
-// midstate returns the marshaled SHA-256 state after the bytes before CounterOffset.
+// midstate returns the marshaled SHA-256 state after the bytes before tailOffset.
 func (d *Destination) midstate() []byte {
 	h := sha256.New()
-	h.Write(d.Raw[:CounterOffset])
+	h.Write(d.Raw[:tailOffset])
 	state, err := h.(encoding.BinaryMarshaler).MarshalBinary()
 	if err != nil {
 		panic("destination: marshaling SHA-256 state: " + err.Error())
@@ -141,45 +144,76 @@ func (d *Destination) midstate() []byte {
 	return state
 }
 
-// Searcher checks counters against a set of prefixes. It hashes the part of
-// the destination before the counter once, so each check only costs the last
-// two SHA-256 blocks.
+// Searcher checks counters against a set of prefixes. It hashes them in
+// batches, and the part of the destination before the counter only once.
 type Searcher struct {
 	dest     *Destination
-	state    []byte
-	h        hash.Hash
-	restore  encoding.BinaryUnmarshaler
-	sum      [sha256.Size]byte
+	hash     searchHash
+	heads    heads
 	prefixes []PrefixBits
+	leading  []leadingBits
+
+	// One bit for each value of the first 15 bits of a hash, three characters
+	// of the address, set if an address with one of the prefixes can have it.
+	// It rules out nearly all hashes with one lookup.
+	filter [1 << 15 / 32]uint32
+}
+
+// leadingBits is the part of a prefix within the first 64 bits of the hash.
+type leadingBits struct {
+	want, mask uint64
 }
 
 // NewSearcher prepares a search of d for any of the given lowercase prefixes.
-// The bytes of d before CounterOffset must not change while it is in use.
+// The bytes of d outside the counter must not change while it is in use.
 func (d *Destination) NewSearcher(prefixes []string) *Searcher {
-	h := sha256.New()
-	s := &Searcher{
-		dest:    d,
-		state:   d.midstate(),
-		h:       h,
-		restore: h.(encoding.BinaryUnmarshaler),
-	}
-	for _, p := range prefixes {
-		s.prefixes = append(s.prefixes, NewPrefixBits(p))
+	s := &Searcher{dest: d}
+	s.hash.init(d)
+	for _, prefix := range prefixes {
+		p := NewPrefixBits(prefix)
+		if p.never {
+			continue
+		}
+		l := leadingBits{binary.BigEndian.Uint64(p.want[:]), binary.BigEndian.Uint64(p.mask[:])}
+		s.prefixes = append(s.prefixes, p)
+		s.leading = append(s.leading, l)
+		for key := l.want >> 49; key <= (l.want|^l.mask)>>49; key++ {
+			s.filter[key/32] |= 1 << (key % 32)
+		}
 	}
 	return s
 }
 
-// Check sets the destination's counter and reports whether its address now
-// starts with one of the prefixes.
-func (s *Searcher) Check(counter uint64) bool {
-	s.dest.SetCounter(counter)
-	if err := s.restore.UnmarshalBinary(s.state); err != nil {
-		panic("destination: restoring SHA-256 state: " + err.Error())
+// Find checks n counters from start on. If one gives an address that starts
+// with one of the prefixes, it returns the first such counter and leaves the
+// destination set to it.
+func (s *Searcher) Find(start uint64, n int) (counter uint64, found bool) {
+	for done := 0; done < n; done += batchSize {
+		first := start + uint64(done)
+		s.hash.heads(first, &s.heads)
+		for i := range min(n-done, batchSize) {
+			h0 := s.heads.h0[i]
+			if s.filter[h0>>22]>>(h0>>17&31)&1 == 0 {
+				continue
+			}
+			head := uint64(h0)<<32 | uint64(s.heads.h1[i])
+			for _, l := range s.leading {
+				if head&l.mask == l.want && s.confirm(first+uint64(i)) {
+					return first + uint64(i), true
+				}
+			}
+		}
 	}
-	s.h.Write(s.dest.Raw[CounterOffset:])
-	sum := s.h.Sum(s.sum[:0])
+	return 0, false
+}
+
+// confirm sets the destination to counter and compares its whole hash with
+// the prefixes.
+func (s *Searcher) confirm(counter uint64) bool {
+	s.dest.SetCounter(counter)
+	sum := sha256.Sum256(s.dest.Raw[:])
 	for i := range s.prefixes {
-		if s.prefixes[i].Match(sum) {
+		if s.prefixes[i].Match(sum[:]) {
 			return true
 		}
 	}

@@ -242,6 +242,9 @@ clEnqueueNDRangeKernel(cl_command_queue command_queue,
 /* --- Flush and Finish APIs ----------------------------------------------- */
 
 extern cl_int
+clFlush(cl_command_queue command_queue);
+
+extern cl_int
 clFinish(cl_command_queue command_queue);
 
 #ifdef __cplusplus

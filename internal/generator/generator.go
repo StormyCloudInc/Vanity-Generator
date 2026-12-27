@@ -2,6 +2,7 @@ package generator
 
 import (
 	"context"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -50,20 +51,6 @@ func New(scheme address.Scheme, prefixes []string, numCores int, useGPU bool, gp
 		useGPU:    useGPU,
 		gpuDevice: gpuDevice,
 	}
-}
-
-// shortestPrefix returns the shortest prefix from the set (used for GPU filtering).
-func (g *Generator) shortestPrefix() string {
-	if len(g.prefixes) == 0 {
-		return ""
-	}
-	shortest := g.prefixes[0]
-	for _, p := range g.prefixes[1:] {
-		if len(p) < len(shortest) {
-			shortest = p
-		}
-	}
-	return shortest
 }
 
 // matchesAny checks if addr starts with any of the configured prefixes.
@@ -189,12 +176,10 @@ func (g *Generator) gpuWorker(ctx context.Context, totalChecked *atomic.Uint64, 
 	// Save the original template — the GPU kernel uses this for all batches.
 	origRaw := i2pCand.Dest.Raw
 
-	batchSize := uint64(1 << 22) // ~4M hashes per dispatch
 	gpuW, err := gpu.NewWorker(gpu.WorkerConfig{
 		DeviceIndex: g.gpuDevice,
 		Template:    i2pCand.Dest.SearchTemplate(),
-		Prefix:      g.shortestPrefix(),
-		BatchSize:   batchSize,
+		Prefixes:    g.prefixes,
 	})
 	if err != nil {
 		return // GPU unavailable, CPU workers continue
@@ -218,14 +203,14 @@ func (g *Generator) gpuWorker(ctx context.Context, totalChecked *atomic.Uint64, 
 		totalChecked.Add(result.Checked)
 		counter += result.Checked
 
-		if result.Found {
+		for _, match := range result.Matches {
 			// Restore original template before mutating for verification,
 			// keeping it aligned with the GPU kernel's baked-in template.
 			i2pCand.Dest.Raw = origRaw
-			i2pCand.Dest.SetCounter(result.MatchCounter)
+			i2pCand.Dest.SetCounter(match)
 			addr := i2pCand.FullAddress()
 			if !g.matchesAny(addr) {
-				continue // false positive from shorter GPU prefix
+				continue // the GPU only compares the first 64 bits
 			}
 			// Clone so continued mutations don't corrupt the sent result
 			snapshot := i2pCand.Clone()
@@ -260,42 +245,45 @@ func (g *Generator) i2pWorker(ctx context.Context, workerID int, totalChecked *a
 
 	baseCounter := uint64(workerID) << 48
 	counter := baseCounter
-	batchSize := uint64(1024)
-	localChecked := uint64(0)
+	const batchSize = 1024
 
-	for {
-		if localChecked%batchSize == 0 {
-			totalChecked.Add(localChecked)
-			localChecked = 0
-			select {
-			case <-ctx.Done():
-				return
-			default:
-			}
+	for batch := 1; ; batch++ {
+		select {
+		case <-ctx.Done():
+			return
+		default:
 		}
 
-		if search.Check(counter) {
-			totalChecked.Add(localChecked + 1)
-			localChecked = 0
-			sendResult(ctx, resultCh, Result{
-				Candidate: i2pCand,
-				Address:   i2pCand.FullAddress(),
-				Attempts:  totalChecked.Load(),
-				Duration:  time.Since(startTime),
-			})
-			// Generate fresh candidate for next match
-			newCand, err := g.scheme.NewCandidate()
-			if err != nil {
-				return
-			}
-			i2pCand = newCand.(*address.I2PCandidate)
-			search = i2pCand.Dest.NewSearcher(g.prefixes)
-			counter = baseCounter // reset counter for new candidate
+		// This loop never blocks. With a worker on every core, the goroutine
+		// that feeds the GPU would wait up to 10 ms for one of them each time
+		// the GPU finishes, so step aside for it, but not so often that many
+		// workers get in each other's way.
+		if batch%16 == 0 {
+			runtime.Gosched()
+		}
+
+		match, found := search.Find(counter, batchSize)
+		if !found {
+			totalChecked.Add(batchSize)
+			counter += batchSize
 			continue
 		}
 
-		counter++
-		localChecked++
+		totalChecked.Add(match - counter + 1)
+		sendResult(ctx, resultCh, Result{
+			Candidate: i2pCand,
+			Address:   i2pCand.FullAddress(),
+			Attempts:  totalChecked.Load(),
+			Duration:  time.Since(startTime),
+		})
+		// Generate fresh candidate for next match
+		newCand, err := g.scheme.NewCandidate()
+		if err != nil {
+			return
+		}
+		i2pCand = newCand.(*address.I2PCandidate)
+		search = i2pCand.Dest.NewSearcher(g.prefixes)
+		counter = baseCounter // reset counter for new candidate
 	}
 }
 

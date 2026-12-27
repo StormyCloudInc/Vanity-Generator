@@ -565,9 +565,9 @@ func (s *state) defaultSpeed() float64 {
 	case address.NetworkTorV3:
 		return 4_200_000 * cores
 	default:
-		speed := 13_000_000 * cores
+		speed := 21_000_000 * cores
 		if gpuOn {
-			speed += 250_000_000
+			speed += 490_000_000
 		}
 		return speed
 	}

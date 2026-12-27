@@ -99,7 +99,11 @@ func (g *Generator) Start(ctx context.Context) (<-chan Result, <-chan Stats) {
 		workerWg.Add(1)
 		go func() {
 			defer workerWg.Done()
-			g.gpuWorker(ctx, &totalChecked, resultCh, startTime)
+			if g.scheme.Network() == address.NetworkTorV3 {
+				g.torGPUWorker(ctx, &totalChecked, resultCh, startTime)
+			} else {
+				g.gpuWorker(ctx, &totalChecked, resultCh, startTime)
+			}
 		}()
 	}
 
@@ -112,22 +116,43 @@ func (g *Generator) Start(ctx context.Context) (<-chan Result, <-chan Stats) {
 		}(i)
 	}
 
-	// Stats reporter
+	// Stats reporter (2-second rolling window so startup/GPU-init latency doesn't
+	// drag down the displayed keys/sec after Start/Restart)
 	statsWg.Add(1)
 	go func() {
 		defer statsWg.Done()
 		ticker := time.NewTicker(250 * time.Millisecond)
 		defer ticker.Stop()
+		type sample struct {
+			at      time.Time
+			checked uint64
+		}
+		const windowSize = 8 // 8 * 250ms = 2.0s rolling window
+		var ring [windowSize]sample
+		ring[0] = sample{at: startTime, checked: 0}
+		count := 1
+		head := 1
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				now := time.Now() // the tick is older if this goroutine had to wait
 				checked := totalChecked.Load()
-				elapsed := time.Since(startTime)
+				elapsed := now.Sub(startTime)
+				oldest := ring[0]
+				if count == windowSize {
+					oldest = ring[head]
+				}
+				ring[head] = sample{at: now, checked: checked}
+				head = (head + 1) % windowSize
+				if count < windowSize {
+					count++
+				}
+				dt := now.Sub(oldest.at).Seconds()
 				kps := 0.0
-				if elapsed.Seconds() > 0 {
-					kps = float64(checked) / elapsed.Seconds()
+				if dt > 0 && checked >= oldest.checked {
+					kps = float64(checked-oldest.checked) / dt
 				}
 				select {
 				case statsCh <- Stats{
@@ -224,6 +249,49 @@ func (g *Generator) gpuWorker(ctx context.Context, totalChecked *atomic.Uint64, 
 	}
 }
 
+func (g *Generator) torGPUWorker(ctx context.Context, totalChecked *atomic.Uint64, resultCh chan<- Result, startTime time.Time) {
+	cand, err := address.NewTorV3Candidate()
+	if err != nil {
+		return
+	}
+	torW, err := gpu.NewTorWorker(gpu.TorWorkerConfig{
+		DeviceIndex: g.gpuDevice,
+		StartPoint:  cand.Point(),
+		Prefixes:    g.prefixes,
+	})
+	if err != nil {
+		return
+	}
+	defer torW.Close()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+		res, err := torW.RunBatch()
+		if err != nil {
+			return
+		}
+		totalChecked.Add(res.Checked)
+		for _, offset := range res.Matches {
+			matched := cand.Clone()
+			matched.AdvanceBy(offset)
+			addr := matched.FullAddress()
+			if !g.matchesAny(addr) {
+				continue // the GPU does not compare the end of very long prefixes
+			}
+			sendResult(ctx, resultCh, Result{
+				Candidate: matched,
+				Address:   addr,
+				Attempts:  totalChecked.Load(),
+				Duration:  time.Since(startTime),
+			})
+		}
+	}
+}
+
 func (g *Generator) worker(ctx context.Context, workerID int, totalChecked *atomic.Uint64, resultCh chan<- Result) {
 	startTime := time.Now()
 
@@ -299,11 +367,16 @@ func (g *Generator) torV3Worker(ctx context.Context, workerID int, totalChecked 
 	}
 	search := cand.NewSearcher(g.prefixes)
 
-	for {
+	for batch := 1; ; batch++ {
 		select {
 		case <-ctx.Done():
 			return
 		default:
+		}
+
+		// Step aside for the goroutine that feeds the GPU, as in i2pWorker
+		if batch%4 == 0 {
+			runtime.Gosched()
 		}
 
 		matches := search.Next()

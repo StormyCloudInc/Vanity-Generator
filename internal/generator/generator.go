@@ -2,6 +2,7 @@ package generator
 
 import (
 	"context"
+	"errors"
 	"runtime"
 	"strings"
 	"sync"
@@ -35,6 +36,7 @@ type Generator struct {
 	useGPU    bool
 	gpuDevice int
 	cancel    context.CancelFunc
+	gpuErr    error // see GPUError
 	mu        sync.Mutex
 }
 
@@ -81,6 +83,7 @@ func (g *Generator) Start(ctx context.Context) (<-chan Result, <-chan Stats) {
 	ctx, cancel := context.WithCancel(ctx)
 	g.mu.Lock()
 	g.cancel = cancel
+	g.gpuErr = nil
 	g.mu.Unlock()
 
 	resultCh := make(chan Result, 16)
@@ -94,15 +97,19 @@ func (g *Generator) Start(ctx context.Context) (<-chan Result, <-chan Stats) {
 
 	// Launch GPU worker if enabled and scheme supports it
 	cpuWorkerOffset := 0
-	if g.useGPU && g.scheme.SupportsGPU() && gpu.Available() {
+	if g.useGPU && g.scheme.SupportsGPU() {
 		cpuWorkerOffset = 1 // reserve workerID 0 counter space for GPU
 		workerWg.Add(1)
 		go func() {
 			defer workerWg.Done()
+			search := g.gpuWorker
 			if g.scheme.Network() == address.NetworkTorV3 {
-				g.torGPUWorker(ctx, &totalChecked, resultCh, startTime)
-			} else {
-				g.gpuWorker(ctx, &totalChecked, resultCh, startTime)
+				search = g.torGPUWorker
+			}
+			if err := search(ctx, &totalChecked, resultCh, startTime); err != nil {
+				g.mu.Lock()
+				g.gpuErr = err
+				g.mu.Unlock()
 			}
 		}()
 	}
@@ -187,15 +194,25 @@ func (g *Generator) Stop() {
 	}
 }
 
-func (g *Generator) gpuWorker(ctx context.Context, totalChecked *atomic.Uint64, resultCh chan<- Result, startTime time.Time) {
-	// GPU only works with I2P scheme (needs the raw destination template)
+// GPUError returns why the GPU has stopped taking part in the search, or nil if
+// it has not. The CPU workers, if there are any, go on without it.
+func (g *Generator) GPUError() error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.gpuErr
+}
+
+// gpuWorker searches for I2P addresses on the GPU until ctx is canceled or the
+// GPU fails, and returns the error in that case.
+func (g *Generator) gpuWorker(ctx context.Context, totalChecked *atomic.Uint64, resultCh chan<- Result, startTime time.Time) error {
+	// This kernel needs the raw destination template of an I2P candidate
 	cand, err := g.scheme.NewCandidate()
 	if err != nil {
-		return
+		return err
 	}
 	i2pCand, ok := cand.(*address.I2PCandidate)
 	if !ok {
-		return // GPU not supported for this scheme
+		return errors.New("no GPU search for this network")
 	}
 
 	// Save the original template — the GPU kernel uses this for all batches.
@@ -207,7 +224,7 @@ func (g *Generator) gpuWorker(ctx context.Context, totalChecked *atomic.Uint64, 
 		Prefixes:    g.prefixes,
 	})
 	if err != nil {
-		return // GPU unavailable, CPU workers continue
+		return err
 	}
 	defer gpuW.Close()
 
@@ -216,13 +233,13 @@ func (g *Generator) gpuWorker(ctx context.Context, totalChecked *atomic.Uint64, 
 	for {
 		select {
 		case <-ctx.Done():
-			return
+			return nil
 		default:
 		}
 
 		result, err := gpuW.RunBatch(counter)
 		if err != nil {
-			return // GPU error, stop GPU worker
+			return err
 		}
 
 		totalChecked.Add(result.Checked)
@@ -249,10 +266,11 @@ func (g *Generator) gpuWorker(ctx context.Context, totalChecked *atomic.Uint64, 
 	}
 }
 
-func (g *Generator) torGPUWorker(ctx context.Context, totalChecked *atomic.Uint64, resultCh chan<- Result, startTime time.Time) {
+// torGPUWorker is gpuWorker for Tor v3 addresses.
+func (g *Generator) torGPUWorker(ctx context.Context, totalChecked *atomic.Uint64, resultCh chan<- Result, startTime time.Time) error {
 	cand, err := address.NewTorV3Candidate()
 	if err != nil {
-		return
+		return err
 	}
 	torW, err := gpu.NewTorWorker(gpu.TorWorkerConfig{
 		DeviceIndex: g.gpuDevice,
@@ -260,19 +278,19 @@ func (g *Generator) torGPUWorker(ctx context.Context, totalChecked *atomic.Uint6
 		Prefixes:    g.prefixes,
 	})
 	if err != nil {
-		return
+		return err
 	}
 	defer torW.Close()
 
 	for {
 		select {
 		case <-ctx.Done():
-			return
+			return nil
 		default:
 		}
 		res, err := torW.RunBatch()
 		if err != nil {
-			return
+			return err
 		}
 		totalChecked.Add(res.Checked)
 		for _, offset := range res.Matches {

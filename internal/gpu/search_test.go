@@ -336,3 +336,57 @@ func bitLen(n uint64) int {
 	}
 	return l
 }
+
+// Check every filter bit, including partial prefixes, shared buckets and
+// the final bit of the final word.
+func TestPrefixFilter(t *testing.T) {
+	prefixes := []string{"a", "bc", "defghi", "defj", "777"}
+	for _, c := range b32Alphabet[:maxTargets-len(prefixes)] {
+		prefixes = append(prefixes, "z"+string(c)+"xyz")
+	}
+	s, err := newSearch([40]uint32{}, prefixes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for key := 0; key < 1<<15; key++ {
+		head := string([]byte{b32Alphabet[key>>10], b32Alphabet[(key>>5)&31], b32Alphabet[key&31]})
+		want := slices.ContainsFunc(prefixes, func(p string) bool {
+			return strings.HasPrefix(p, head) || strings.HasPrefix(head, p)
+		})
+		got := s.params[paramFilter+key/32]&(1<<(key%32)) != 0
+		if got != want {
+			t.Fatalf("filter for %q = %t, want %t", head, got, want)
+		}
+	}
+}
+
+// Plant a match for every output slot, including the first and last
+// counters of a batch ending at the low-word wrap.
+func TestGPUFullPrefixList(t *testing.T) {
+	if !Available() {
+		t.Skip("no GPU device")
+	}
+	tmpl, hash := randomTemplate(rand.New(rand.NewSource(5)))
+	const count = 1 << 16
+	const start = 1<<32 - count
+	var prefixes []string
+	var want []uint64
+	for i := 0; i < maxTargets; i++ {
+		c := uint64(start) + uint64(i*(count-1)/(maxTargets-1))
+		prefixes = append(prefixes, b32(hash(c), 12))
+		want = append(want, c)
+	}
+	w, err := NewWorker(WorkerConfig{Template: tmpl, Prefixes: prefixes})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	w.size = count
+	res, err := w.RunBatch(start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Checked != count || !slices.Equal(res.Matches, want) {
+		t.Fatalf("checked %d, matches %x, want %x", res.Checked, res.Matches, want)
+	}
+}

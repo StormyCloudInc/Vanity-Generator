@@ -57,7 +57,12 @@ const (
 	paramW29    = 41 // 7 words: fixed parts of schedule words 29-35
 	paramTarget = 48 // 4 words per prefix: wanted bits and mask for hash word 0, then word 1
 
-	paramsLength = paramTarget + 4*maxTargets
+	// One bit for each possible three-character Base32 prefix. For large
+	// lists, one lookup can rule out nearly all hashes before the full
+	// comparisons. Small lists cost less to compare directly.
+	filterThreshold = 16
+	paramFilter     = paramTarget + 4*maxTargets
+	paramsLength    = paramFilter + 1024
 )
 
 var k256 = [64]uint32{
@@ -211,6 +216,14 @@ func newSearch(tmpl [40]uint32, prefixes []string) (*search, error) {
 
 	for i, t := range targets {
 		copy(p[paramTarget+4*i:], []uint32{t.want[0], t.mask[0], t.want[1], t.mask[1]})
+		if len(targets) >= filterThreshold {
+			// For a one- or two-character target, include every possible
+			// completion to three characters.
+			first, last := t.want[0]>>17, (t.want[0]|^t.mask[0])>>17
+			for key := first; key <= last; key++ {
+				p[paramFilter+key/32] |= 1 << (key % 32)
+			}
+		}
 	}
 	return s, nil
 }
@@ -322,13 +335,16 @@ func kernelBody(last [16]uint32, targets int) string {
 	// same prefix in one batch overwrite each other, but each prefix reports
 	// in its own place, so that a common one does not hide a rare one.
 	loop.WriteString("        uint h0 = s0 + a, h1 = s1 + b;\n")
+	if targets >= filterThreshold {
+		fmt.Fprintf(&loop, "        if ((p[%d + (h0 >> 22)] & (1u << ((h0 >> 17) & 31u))) == 0u) continue;\n", paramFilter)
+	}
 	for i := 0; i < targets; i++ {
 		t := paramTarget + 4*i
 		fmt.Fprintf(&loop, "        if ((((h0 ^ %s) & %s) | ((h1 ^ %s) & %s)) == 0u) { out[%d] = 1u; out[%d] = n; }\n",
 			param(t), param(t+1), param(t+2), param(t+3), 2*i, 2*i+1)
 	}
 
-	for i := 0; i < paramsLength; i++ {
+	for i := 0; i < paramFilter; i++ {
 		if used[i] {
 			fmt.Fprintf(&b, "    const uint q%d = p[%d];\n", i, i)
 		}

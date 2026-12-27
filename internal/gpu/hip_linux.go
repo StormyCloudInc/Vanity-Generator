@@ -46,7 +46,7 @@ static struct {
 #define HIP_MEMCPY_DEVICE_TO_HOST 2
 
 // Number of 32-bit words in the parameter buffer passed with every batch.
-#define HIP_PARAM_WORDS 176
+#define HIP_PARAM_WORDS 1200
 
 // Number of 32-bit words in the result buffer: a found flag and the matching
 // nonce for each prefix the kernel can look for.

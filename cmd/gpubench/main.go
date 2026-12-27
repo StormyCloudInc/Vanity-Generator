@@ -23,7 +23,17 @@ func main() {
 	seconds := flag.Int("seconds", 10, "how long to measure each device")
 	backend := flag.String("backend", "", "test only this backend: metal, opencl or hip (default: all)")
 	only := flag.Int("device", -1, "index of the one device to test (default: all)")
+	prefixCount := flag.Int("prefixes", 1, "number of distinct prefixes for the speed test (1-32)")
 	flag.Parse()
+	const alphabet = "zyxwvutsrqponmlkjihgfedcba234567"
+	if *prefixCount < 1 || *prefixCount > len(alphabet) {
+		fmt.Fprintln(os.Stderr, "-prefixes must be between 1 and 32")
+		os.Exit(2)
+	}
+	prefixes := make([]string, *prefixCount)
+	for i := range prefixes {
+		prefixes[i] = alphabet[i:i+1] + "zzzzzzzzzzz"
+	}
 
 	// A backend that is not wanted is not started at all
 	wanted := func(name string) bool {
@@ -69,7 +79,7 @@ func main() {
 			failed = true
 			continue
 		}
-		if err := t.measure(time.Duration(*seconds) * time.Second); err != nil {
+		if err := t.measure(time.Duration(*seconds)*time.Second, prefixes); err != nil {
 			fmt.Println("  speed FAILED:", err)
 			failed = true
 		}
@@ -131,12 +141,12 @@ func (t target) verify() error {
 }
 
 // measure runs a search that will not finish and reports its speed.
-func (t target) measure(duration time.Duration) error {
+func (t target) measure(duration time.Duration, prefixes []string) error {
 	dest, err := destination.NewRandom()
 	if err != nil {
 		return err
 	}
-	w, err := t.newWorker(gpu.WorkerConfig{DeviceIndex: t.Index, Template: dest.SearchTemplate(), Prefixes: []string{"zzzzzzzzzzzz"}})
+	w, err := t.newWorker(gpu.WorkerConfig{DeviceIndex: t.Index, Template: dest.SearchTemplate(), Prefixes: prefixes})
 	if err != nil {
 		return err
 	}

@@ -15,7 +15,7 @@ package gpu
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
-#include <time.h>
+#include "opencl_wait.h"
 
 // Number of 32-bit words in the parameter buffer passed with every batch.
 #define OCL_PARAM_WORDS 1200
@@ -34,27 +34,6 @@ typedef struct {
     int outDirty;
     double nsPerThread; // how long a kernel thread took in the last batch
 } OpenCLWorker;
-
-// NVIDIA's driver keeps a CPU core busy for as long as it waits for the GPU.
-// Sleeping for most of the time a batch is expected to take leaves that core
-// to the CPU search. Not on Windows, where a sleep can last 15 ms too long.
-#ifdef _WIN32
-static double nowNs(void) { return 0; }
-static void sleepNs(double ns) { (void)ns; }
-#else
-static double nowNs(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return t.tv_sec * 1e9 + t.tv_nsec;
-}
-
-static void sleepNs(double ns) {
-    if (ns < 1e6) return;
-    struct timespec t = {(time_t)(ns / 1e9), 0};
-    t.tv_nsec = (long)(ns - t.tv_sec * 1e9);
-    nanosleep(&t, NULL);
-}
-#endif
 
 static cl_device_id* g_devices = NULL;
 static int g_deviceCount = 0;
@@ -129,6 +108,7 @@ int oclDeviceCount(void) {
     return g_deviceCount;
 }
 
+// Also used by the Tor search in tor_opencl.go
 cl_device_id oclGetDevice(int index) {
     ensureInit();
     if (index < 0 || index >= g_deviceCount) return NULL;
